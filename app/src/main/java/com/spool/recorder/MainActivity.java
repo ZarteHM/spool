@@ -19,6 +19,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -181,18 +182,30 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
         pnl.setBackground(bg);
         pnl.setClickable(true); // ne laisse pas passer les touchers vers la bobine
 
+        pnl.addView(section("PROFILS  ·  appui long sur un profil perso pour le supprimer"));
+        HorizontalScrollView hs = new HorizontalScrollView(this);
+        hs.setHorizontalScrollBarEnabled(false);
+        chipRow = new LinearLayout(this);
+        chipRow.setGravity(Gravity.CENTER_VERTICAL);
+        hs.addView(chipRow, new FrameLayout.LayoutParams(-2, -1));
+        pnl.addView(hs, new LinearLayout.LayoutParams(-1, dp(36)));
+
         pnl.addView(section("BANDE"));
         LinearLayout k1 = new LinearLayout(this);
-        addKnob(k1, new KnobView(this, "PLEURAGE", 0, 1, 0, engine.fxWow).format(this::pct).onChange(v -> { engine.fxWow = v; saveState(); }));
-        addKnob(k1, new KnobView(this, "SCINTIL.", 0, 1, 0, engine.fxFlutter).format(this::pct).onChange(v -> { engine.fxFlutter = v; saveState(); }));
-        addKnob(k1, new KnobView(this, "SATUR.", 0, 1, 0, engine.fxSat).format(this::pct).onChange(v -> { engine.fxSat = v; saveState(); }));
+        fxKnobs[0] = new KnobView(this, "PLEURAGE", 0, 1, 0, engine.fxWow).format(this::pct).onChange(v -> { engine.fxWow = v; fxChanged(); });
+        fxKnobs[1] = new KnobView(this, "SCINTIL.", 0, 1, 0, engine.fxFlutter).format(this::pct).onChange(v -> { engine.fxFlutter = v; fxChanged(); });
+        fxKnobs[2] = new KnobView(this, "SATUR.", 0, 1, 0, engine.fxSat).format(this::pct).onChange(v -> { engine.fxSat = v; fxChanged(); });
+        fxKnobs[3] = new KnobView(this, "SOUFFLE", 0, 1, 0, engine.fxHiss).format(this::pct).onChange(v -> { engine.fxHiss = v; fxChanged(); });
+        fxKnobs[4] = new KnobView(this, "LO-FI", 0, 1, 0, engine.fxLofi).format(this::pct).onChange(v -> { engine.fxLofi = v; fxChanged(); });
+        fxKnobs[5] = new KnobView(this, "MOTEUR", 0, 1, 0.35f, engine.fxMotor)
+                .format(v -> String.format(Locale.ROOT, "%.2f s", 0.006 + v * 0.9)).onChange(v -> { engine.fxMotor = v; fxChanged(); });
+        for (int i = 0; i < 3; i++) addKnob(k1, fxKnobs[i]);
         pnl.addView(k1, new LinearLayout.LayoutParams(-1, 0, 1));
         LinearLayout k2 = new LinearLayout(this);
-        addKnob(k2, new KnobView(this, "SOUFFLE", 0, 1, 0, engine.fxHiss).format(this::pct).onChange(v -> { engine.fxHiss = v; saveState(); }));
-        addKnob(k2, new KnobView(this, "LO-FI", 0, 1, 0, engine.fxLofi).format(this::pct).onChange(v -> { engine.fxLofi = v; saveState(); }));
-        addKnob(k2, new KnobView(this, "MOTEUR", 0, 1, 0.35f, engine.fxMotor)
-                .format(v -> String.format(Locale.ROOT, "%.2f s", 0.006 + v * 0.9)).onChange(v -> { engine.fxMotor = v; saveState(); }));
+        for (int i = 3; i < 6; i++) addKnob(k2, fxKnobs[i]);
         pnl.addView(k2, new LinearLayout.LayoutParams(-1, 0, 1));
+        loadProfiles();
+        rebuildChips();
 
         pnl.addView(section("MIXAGE  ·  volume / balance"));
         LinearLayout k3 = new LinearLayout(this);
@@ -216,6 +229,165 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
     }
 
     private String pct(float v) { return Math.round(v * 100) + " %"; }
+
+    // ---------- profils d'effets ----------
+    /** Valeurs dans l'ordre : pleurage, scintillement, saturation, souffle, lo-fi, moteur. */
+    static final class Profile {
+        final String name; final float[] v; final boolean builtin;
+        Profile(String n, boolean b, float... v) { name = n; builtin = b; this.v = v; }
+    }
+
+    private static final Profile[] BUILTIN = {
+            new Profile("Neuf", true, 0f, 0f, 0f, 0f, 0f, 0.2f),
+            new Profile("Studio", true, 0.04f, 0.05f, 0.45f, 0.08f, 0.04f, 0.55f),
+            new Profile("Cassette", true, 0.35f, 0.25f, 0.3f, 0.3f, 0.3f, 0.4f),
+            new Profile("Baladeur", true, 0.55f, 0.35f, 0.2f, 0.35f, 0.4f, 0.3f),
+            new Profile("Dictaphone", true, 0.25f, 0.55f, 0.55f, 0.55f, 0.82f, 0.25f),
+            new Profile("Lo-fi", true, 0.45f, 0.15f, 0.25f, 0.35f, 0.6f, 0.35f),
+            new Profile("Grenier", true, 0.85f, 0.45f, 0.35f, 0.5f, 0.55f, 0.8f),
+            new Profile("Ralenti", true, 0.1f, 0.05f, 0.2f, 0.15f, 0.15f, 1f),
+    };
+
+    private final KnobView[] fxKnobs = new KnobView[6];
+    private final java.util.List<Profile> userProfiles = new java.util.ArrayList<>();
+    private LinearLayout chipRow;
+    private final java.util.List<TextView> chips = new java.util.ArrayList<>();
+    private final java.util.List<Profile> chipProfiles = new java.util.ArrayList<>();
+
+    private float[] currentFx() {
+        return new float[]{engine.fxWow, engine.fxFlutter, engine.fxSat, engine.fxHiss, engine.fxLofi, engine.fxMotor};
+    }
+
+    private void fxChanged() {
+        saveState();
+        refreshChips();
+    }
+
+    private void applyProfile(Profile pr) {
+        float[] v = pr.v;
+        engine.fxWow = v[0]; engine.fxFlutter = v[1]; engine.fxSat = v[2];
+        engine.fxHiss = v[3]; engine.fxLofi = v[4]; engine.fxMotor = v[5];
+        for (int i = 0; i < 6; i++) fxKnobs[i].setValue(v[i]);
+        fxChanged();
+    }
+
+    private boolean matches(Profile pr) {
+        float[] c = currentFx();
+        for (int i = 0; i < 6; i++) if (Math.abs(c[i] - pr.v[i]) > 0.006f) return false;
+        return true;
+    }
+
+    private TextView chip(String text) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextSize(12);
+        t.setGravity(Gravity.CENTER);
+        t.setPadding(dp(12), 0, dp(12), 0);
+        t.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, dp(30));
+        lp.rightMargin = dp(6);
+        chipRow.addView(t, lp);
+        return t;
+    }
+
+    private void styleChip(TextView t, boolean on, boolean add) {
+        android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable();
+        g.setCornerRadius(dp(15));
+        if (add) { g.setColor(0x00000000); g.setStroke(dp(1), GRAPHITE); t.setTextColor(GRAPHITE); }
+        else if (on) { g.setColor(GRAPHITE); t.setTextColor(MINT); }
+        else { g.setColor(STONE); t.setTextColor(GRAPHITE); }
+        t.setBackground(g);
+    }
+
+    private void rebuildChips() {
+        chipRow.removeAllViews();
+        chips.clear();
+        chipProfiles.clear();
+        java.util.List<Profile> all = new java.util.ArrayList<>(java.util.Arrays.asList(BUILTIN));
+        all.addAll(userProfiles);
+        for (Profile pr : all) {
+            TextView t = chip(pr.builtin ? pr.name : "★ " + pr.name);
+            t.setOnClickListener(v -> applyProfile(pr));
+            if (!pr.builtin) t.setOnLongClickListener(v -> { confirmDeleteProfile(pr); return true; });
+            chips.add(t);
+            chipProfiles.add(pr);
+        }
+        TextView add = chip("+ Enregistrer");
+        styleChip(add, false, true);
+        add.setOnClickListener(v -> askSaveProfile());
+        refreshChips();
+    }
+
+    private void refreshChips() {
+        for (int i = 0; i < chips.size(); i++) styleChip(chips.get(i), matches(chipProfiles.get(i)), false);
+    }
+
+    private void askSaveProfile() {
+        final android.widget.EditText in = new android.widget.EditText(this);
+        in.setSingleLine(true);
+        in.setHint("Nom du profil");
+        in.setText("Mon profil " + (userProfiles.size() + 1));
+        in.selectAll();
+        FrameLayout wrap = new FrameLayout(this);
+        wrap.setPadding(dp(20), dp(8), dp(20), 0);
+        wrap.addView(in);
+        new AlertDialog.Builder(this)
+                .setTitle("Enregistrer les réglages actuels")
+                .setView(wrap)
+                .setPositiveButton("Enregistrer", (d, w) -> {
+                    String n = in.getText().toString().trim();
+                    if (n.isEmpty()) return;
+                    for (Profile b : BUILTIN) if (b.name.equalsIgnoreCase(n)) { toast("Ce nom est déjà pris par un profil fourni"); return; }
+                    for (int i = 0; i < userProfiles.size(); i++)
+                        if (userProfiles.get(i).name.equalsIgnoreCase(n)) { userProfiles.remove(i); break; }
+                    userProfiles.add(new Profile(n, false, currentFx()));
+                    saveProfiles();
+                    rebuildChips();
+                    toast("Profil « " + n + " » enregistré");
+                })
+                .setNegativeButton("Annuler", null)
+                .show();
+    }
+
+    private void confirmDeleteProfile(Profile pr) {
+        new AlertDialog.Builder(this)
+                .setTitle("Supprimer « " + pr.name + " » ?")
+                .setMessage("Les réglages en cours ne changent pas.")
+                .setPositiveButton("Supprimer", (d, w) -> {
+                    userProfiles.remove(pr);
+                    saveProfiles();
+                    rebuildChips();
+                })
+                .setNegativeButton("Annuler", null)
+                .show();
+    }
+
+    private void loadProfiles() {
+        userProfiles.clear();
+        String js = getSharedPreferences("spool", MODE_PRIVATE).getString("profiles", "[]");
+        try {
+            org.json.JSONArray a = new org.json.JSONArray(js);
+            for (int i = 0; i < a.length(); i++) {
+                org.json.JSONObject o = a.getJSONObject(i);
+                org.json.JSONArray v = o.getJSONArray("v");
+                float[] f = new float[6];
+                for (int k = 0; k < 6 && k < v.length(); k++) f[k] = (float) v.getDouble(k);
+                userProfiles.add(new Profile(o.getString("name"), false, f));
+            }
+        } catch (org.json.JSONException ignored) {}
+    }
+
+    private void saveProfiles() {
+        org.json.JSONArray a = new org.json.JSONArray();
+        try {
+            for (Profile pr : userProfiles) {
+                org.json.JSONArray v = new org.json.JSONArray();
+                for (float f : pr.v) v.put((double) f);
+                a.put(new org.json.JSONObject().put("name", pr.name).put("v", v));
+            }
+        } catch (org.json.JSONException ignored) {}
+        getSharedPreferences("spool", MODE_PRIVATE).edit().putString("profiles", a.toString()).apply();
+    }
 
     private TextView section(String t) {
         TextView tv = new TextView(this);

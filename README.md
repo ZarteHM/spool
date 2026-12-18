@@ -10,6 +10,7 @@ Enregistreur audio de poche pour Android, pensé comme une petite machine à ban
 - **Transport** : `●` enregistrer · `▶` lecture/pause · `■` stop (deux fois = retour au début).
 - **Vitesse** : `−` / `+` de ×0,5 à ×2 (la hauteur suit, comme une bande) · `REV` lecture inversée.
 - **Effets de bande** (touche `FX`) : pleurage, scintillement, saturation, souffle, filtre lo-fi et moteur (temps de démarrage et de freinage de la bande). Ils s'entendent en lecture et sont inclus à l'export.
+- **Profils d'effets** (panneau `FX`) : Neuf, Studio, Cassette, Baladeur, Dictaphone, Lo-fi, Grenier, Ralenti, plus vos propres profils (« + Enregistrer », appui long pour supprimer).
 - **Table de mixage** (touche `FX`) : volume et balance pour chacune des 3 pistes.
 - **Repères** `◆1` `◆2` `◆3` : appui long pour poser un repère, appui pour y sauter (3 par piste).
 - **Boucle A-B** : `A` marque le début, `B` la fin et lance la boucle ; appui long sur `A` ou `B` pour l'effacer.

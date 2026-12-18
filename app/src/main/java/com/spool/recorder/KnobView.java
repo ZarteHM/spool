@@ -42,6 +42,13 @@ public class KnobView extends View {
     public KnobView onChange(Listener l) { listener = l; return this; }
     public KnobView format(Format f) { format = f; return this; }
 
+    /** Change la valeur sans prévenir le listener (chargement d'un profil). */
+    public void setValue(float v) {
+        value = Math.max(min, Math.min(max, v));
+        lastStep = Math.round(norm() * 20);
+        invalidate();
+    }
+
     private float norm() { return (value - min) / (max - min); }
 
     private void set(float v) {
