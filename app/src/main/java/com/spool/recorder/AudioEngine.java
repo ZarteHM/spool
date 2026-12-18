@@ -115,6 +115,8 @@ public class AudioEngine {
     public volatile int punchTrack = 0;
     private Thread punchThread;
     private boolean punchLoopWas;
+    /** Après B, la bande continue sans boucler ; la boucle revient à l'arrêt. */
+    private volatile boolean punchTail;
     private float punchSpeedWas = 1f;
 
     /** Message affiché à l'écran pendant une opération longue (import…), sinon null. */
@@ -399,6 +401,7 @@ public class AudioEngine {
         if (mode == REC || punch) return false;
         final int a = loopA, b = loopB;
         if (a < 0 || b <= a) return false;
+        stopPunch(); // fin d'écoute d'un punch précédent
         final int cur = current;
         int minBuf = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         final AudioRecord ar;
@@ -457,10 +460,16 @@ public class AudioEngine {
             punchWriting = false;
             try { ar.stop(); } catch (IllegalStateException ignored) {}
             ar.release();
-            speed = punchSpeedWas;
-            loopOn = punchLoopWas;
             if (wp > a) punchDone = true;
             punch = false;
+            // on écoute la suite normalement ; vitesse et boucle reviennent quand la bande s'arrête
+            punchTail = true;
+            while (punchTail && mode == PLAY) {
+                try { Thread.sleep(50); } catch (InterruptedException e) { break; }
+            }
+            punchTail = false;
+            speed = punchSpeedWas;
+            loopOn = punchLoopWas;
         }, "spool-punch");
         punchThread.start();
         return true;
@@ -469,6 +478,7 @@ public class AudioEngine {
     public synchronized void stopPunch() {
         if (!punch && punchThread == null) return;
         punch = false;
+        punchTail = false;
         if (punchThread != null) {
             try { punchThread.join(1000); } catch (InterruptedException ignored) {}
             punchThread = null;

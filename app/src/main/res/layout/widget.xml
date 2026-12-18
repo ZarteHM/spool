@@ -14,7 +14,7 @@
         android:layout_height="48dp"
         android:contentDescription="Ouvrir Spool"
         android:scaleType="fitCenter"
-        android:src="@drawable/ic_fg" />
+        android:src="@drawable/widget_reel" />
 
     <TextView
         android:id="@+id/w_title"

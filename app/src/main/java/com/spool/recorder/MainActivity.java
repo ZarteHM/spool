@@ -632,7 +632,17 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
         if (in == null) return;
         if (ACTION_REC.equals(in.getAction())) {
             setIntent(new Intent());
-            if (engine.mode != AudioEngine.REC && engine.countIn == 0) h.post(this::rec);
+            if (engine.mode == AudioEngine.REC || engine.countIn > 0 || engine.punch) return;
+            // prise rapide : sur la première piste vide, sinon à la suite de la piste en cours ;
+            // jamais par-dessus un enregistrement existant
+            engine.mode = AudioEngine.IDLE;
+            int target = -1;
+            for (int i = 0; i < 3 && target < 0; i++) if (engine.tracks[i].frames() == 0) target = i;
+            if (target >= 0) { engine.current = target; engine.seek(0); }
+            else engine.seek(engine.tracks[engine.current].frames());
+            engine.mix = false;
+            toast("Prise rapide sur la piste " + (engine.current + 1));
+            h.post(this::rec);
             return;
         }
         Uri u = null;

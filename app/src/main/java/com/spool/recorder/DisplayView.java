@@ -235,10 +235,10 @@ public class DisplayView extends View {
         p.setColor(RED);
         p.setStrokeWidth(2 * d);
         c.drawLine(hx, wy0 - 2 * d, hx, wy1 + 2 * d, p);
-        p.setTextAlign(Paint.Align.LEFT);
+        p.setTextAlign(Paint.Align.RIGHT);
         p.setTextSize(8 * d);
         p.setColor(DIM);
-        c.drawText("PISTE ENTIÈRE", pad, wy1 + 9 * d, p);
+        c.drawText("PISTE ENTIÈRE", pad + ww, wy0 - 3 * d, p);
     }
 
     private void computePeaks(int cols, int ml) {

@@ -32,6 +32,8 @@ final class Exporter {
             int track = -1;
             boolean inputDone = false, muxing = false;
             int frame = 0;
+            // un peu de silence en fin de flux : l'encodeur garde une trame en réserve
+            final int total = frames + 4096;
             long lastReport = 0;
             while (true) {
                 if (!inputDone) {
@@ -40,13 +42,16 @@ final class Exporter {
                         ByteBuffer b = codec.getInputBuffer(in);
                         b.clear();
                         b.order(ByteOrder.LITTLE_ENDIAN);
-                        int n = Math.min(frames - frame, b.capacity() / 4);
+                        int n = Math.min(total - frame, b.capacity() / 4);
                         long pts = frame * 1_000_000L / sr;
                         if (n <= 0) {
                             codec.queueInputBuffer(in, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
                             inputDone = true;
                         } else {
-                            b.asShortBuffer().put(pcm, frame * 2, n * 2);
+                            int real = Math.max(0, Math.min(n, frames - frame));
+                            java.nio.ShortBuffer sb = b.asShortBuffer();
+                            if (real > 0) sb.put(pcm, frame * 2, real * 2);
+                            for (int i = real * 2; i < n * 2; i++) sb.put((short) 0);
                             codec.queueInputBuffer(in, 0, n * 4, pts, 0);
                             frame += n;
                             if (prog != null && frame - lastReport > sr) { lastReport = frame; prog.on(frame / (float) frames); }
