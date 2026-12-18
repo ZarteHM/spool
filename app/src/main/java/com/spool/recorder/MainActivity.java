@@ -45,6 +45,8 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
     private View fxPanel;
     private final Handler h = new Handler(Looper.getMainLooper());
     private int speedIdx = 2;
+    /** Vrai tant que l'écran de Spool est au premier plan (lu par le service de lecture). */
+    static volatile boolean visible;
     private boolean pendingRec;
     private float dp;
 
@@ -69,14 +71,23 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
                 View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
-        engine = new AudioEngine(this);
-        engine.load(getFilesDir());
-        loadState();
+        if (AudioEngine.shared != null) {
+            // l'activité revient alors que le service jouait encore : on reprend le même moteur
+            engine = AudioEngine.shared;
+            engine.setListener(this);
+            for (int i = 0; i < SPEEDS.length; i++) if (SPEEDS[i] == engine.speed) speedIdx = i;
+        } else {
+            engine = new AudioEngine(this);
+            engine.load(getFilesDir());
+            loadState();
+            AudioEngine.shared = engine;
+        }
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(BODY);
         root.setPadding(dp(18), dp(14), dp(18), dp(18));
+        root.setClipToPadding(false);
 
         // en-tête : nom (toucher = mises à jour), import, export
         LinearLayout head = new LinearLayout(this);
@@ -102,7 +113,7 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
         root.addView(head, new LinearLayout.LayoutParams(-1, -2));
 
         display = new DisplayView(this, engine);
-        LinearLayout.LayoutParams dl = new LinearLayout.LayoutParams(-1, dp(140));
+        LinearLayout.LayoutParams dl = new LinearLayout.LayoutParams(-1, dp(124));
         dl.topMargin = dp(10);
         root.addView(display, dl);
 
@@ -112,9 +123,13 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
         stage.addView(reel, new FrameLayout.LayoutParams(-1, -1));
         fxPanel = buildFxPanel();
         fxPanel.setVisibility(View.GONE);
-        stage.addView(fxPanel, new FrameLayout.LayoutParams(-1, -1));
+        // la bobine déborde dans les marges latérales ; le panneau FX garde l'alignement
+        FrameLayout.LayoutParams fl = new FrameLayout.LayoutParams(-1, -1);
+        fl.leftMargin = fl.rightMargin = dp(14);
+        stage.addView(fxPanel, fl);
         LinearLayout.LayoutParams rl = new LinearLayout.LayoutParams(-1, 0, 1);
-        rl.topMargin = dp(8);
+        rl.leftMargin = rl.rightMargin = -dp(14);
+        rl.topMargin = dp(4);
         rl.bottomMargin = dp(4);
         root.addView(stage, rl);
 
@@ -742,11 +757,18 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
     private void play() {
         if (engine.mode == AudioEngine.REC) return;
         if (engine.mode == AudioEngine.PLAY) { engine.mode = AudioEngine.IDLE; return; }
-        int ml = engine.maxLen();
-        if (ml == 0) { toast("Piste vide — enregistrez avec ●"); return; }
-        if (!engine.reverse && engine.pos >= ml - 10) engine.seek(0);
-        if (engine.reverse && engine.pos <= 10) engine.seek(ml);
-        engine.mode = AudioEngine.PLAY;
+        if (!engine.startPlay()) { toast("Piste vide — enregistrez avec ●"); return; }
+        askNotificationsOnce();
+    }
+
+    /** Android 13+ : la notification de lecture en arrière-plan demande une autorisation. */
+    private void askNotificationsOnce() {
+        if (Build.VERSION.SDK_INT < 33) return;
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return;
+        android.content.SharedPreferences sp = getSharedPreferences("spool", MODE_PRIVATE);
+        if (sp.getBoolean("askedNotif", false)) return;
+        sp.edit().putBoolean("askedNotif", true).apply();
+        requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2);
     }
 
     private void stop() {
@@ -817,6 +839,10 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
     @Override
     protected void onResume() {
         super.onResume();
+        visible = true;
+        if (PlaybackService.running) // l'app reprend la main sur la lecture
+            startService(new Intent(this, PlaybackService.class).setAction(PlaybackService.ACTION_DETACH));
+        engine.setListener(this);
         engine.startOutput();
         if (pendingUpdate != null && getPackageManager().canRequestPackageInstalls()) {
             Updater.Release r = pendingUpdate;
@@ -829,8 +855,19 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
     @Override
     protected void onPause() {
         super.onPause();
+        visible = false;
         h.removeCallbacks(tick);
         if (engine.mode == AudioEngine.REC) finishRec();
+        if (engine.mode == AudioEngine.PLAY && !isChangingConfigurations()) {
+            // la lecture continue en arrière-plan, portée par le service
+            engine.setListener(null);
+            try {
+                startForegroundService(new Intent(this, PlaybackService.class));
+                return;
+            } catch (RuntimeException e) {
+                // démarrage refusé par le système : on coupe comme avant
+            }
+        }
         engine.shutdown();
     }
 }

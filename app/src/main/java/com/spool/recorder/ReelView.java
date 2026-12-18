@@ -79,7 +79,7 @@ public class ReelView extends View {
     protected void onDraw(Canvas c) {
         float w = getWidth(), h = getHeight();
         float cx = w / 2f, cy = h / 2f;
-        float R = Math.min(w, h) / 2f - 8 * d;
+        float R = Math.min(w, h) / 2f - 2 * d;
         if (R <= 0) return;
         double pos = engine.mode == AudioEngine.REC || !engine.scrubbing ? engine.pos : engine.pos;
         int ml = engine.maxLen();

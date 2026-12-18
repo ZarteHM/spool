@@ -81,9 +81,26 @@ public class AudioEngine {
     private volatile double seekReq = Double.NaN;
     private volatile boolean running = false;
     private Thread outThread, recThread;
-    private final Listener listener;
+    private volatile Listener listener;
+
+    /** Moteur partagé entre l'activité et le service de lecture en arrière-plan. */
+    public static AudioEngine shared;
 
     public AudioEngine(Listener l) { listener = l; }
+
+    public void setListener(Listener l) { listener = l; }
+
+    /** Lance la lecture (retour au début si la tête est en bout de bande). Faux s'il n'y a rien à lire. */
+    public boolean startPlay() {
+        if (mode == REC) return false;
+        int ml = maxLen();
+        if (ml == 0) return false;
+        if (!reverse && pos >= ml - 10) seek(0);
+        if (reverse && pos <= 10) seek(ml);
+        startOutput();
+        mode = PLAY;
+        return true;
+    }
 
     public int maxLen() {
         if (!mix) return tracks[current].frames();

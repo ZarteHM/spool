@@ -18,6 +18,7 @@ Enregistreur audio de poche pour Android, pensé comme une petite machine à ban
 - **IMPORT** (en haut) : charge un fichier audio (MP3, AAC/M4A, FLAC, OGG/Opus, WAV…) sur la piste choisie, jusqu'à 12 min, pour le lire, le scrubber ou l'accompagner. Vous pouvez aussi ouvrir ou partager un fichier audio vers Spool depuis une autre app : il vous demande alors sur quelle piste le poser.
 - **Stéréo** : les morceaux importés gardent leur stéréo ; le micro enregistre en mono.
 - **EXPORT** : WAV stéréo 44,1 kHz / 16 bits de la piste ou du mixage dans `Musique/Spool/`.
+- **Lecture en arrière-plan** : quittez l'app pendant la lecture, la bande continue. Une notification (et l'écran verrouillé) donne lecture/pause et arrêt ; la lecture se met en pause si les écouteurs sont débranchés ou si une autre app prend le son.
 - Sauvegarde automatique des pistes entre deux sessions.
 - **Mises à jour intégrées** : Spool regarde une fois par jour s'il existe une release plus récente sur GitHub (touchez l'en-tête « spool » pour vérifier tout de suite), télécharge l'APK et lance l'installation. Les pistes sont conservées. Le dépôt doit être public pour que l'app puisse lire les releases.
 
@@ -42,6 +43,7 @@ L'APK est produit dans `app/build/outputs/apk/release/`. Il est signé avec la c
 | `ReelView.java` | La bobine dessinée et son geste de rotation |
 | `DisplayView.java` | L'écran (temps, forme d'onde, vu-mètre) |
 | `KeyView.java` | Touches dessinées avec relief et LED |
+| `PlaybackService.java` | Lecture en arrière-plan : notification, contrôles média, focus audio |
 | `MainActivity.java` | Mise en page et actions |
 
 Aucune dépendance externe : uniquement le SDK Android.
