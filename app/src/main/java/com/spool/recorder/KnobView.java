@@ -75,7 +75,7 @@ public class KnobView extends View {
         p.setStyle(Paint.Style.STROKE);
         p.setStrokeCap(Paint.Cap.ROUND);
         p.setStrokeWidth(3 * d);
-        p.setColor(0x332A2A2A);
+        p.setColor(Theme.alpha(Theme.cur.onPanel, 0x33));
         c.drawArc(rf, 135, 270, false, p);
         p.setColor(0xFFE4572E);
         boolean bipolar = min < 0 && max > 0;
@@ -90,7 +90,7 @@ public class KnobView extends View {
 
         // corps
         p.setStyle(Paint.Style.FILL);
-        p.setColor(0xFF2A2A2A);
+        p.setColor(Theme.cur.dark);
         c.drawCircle(cx, cy, R * 0.74f, p);
         p.setColor(0x14FFFFFF);
         c.drawCircle(cx, cy - R * 0.06f, R * 0.6f, p);
@@ -98,7 +98,7 @@ public class KnobView extends View {
         double a = Math.toRadians(135 + 270 * n);
         p.setStrokeWidth(2.5f * d);
         p.setStyle(Paint.Style.STROKE);
-        p.setColor(0xFFE9E4D8);
+        p.setColor(Theme.cur.cream);
         c.drawLine(cx + (float) Math.cos(a) * R * 0.25f, cy + (float) Math.sin(a) * R * 0.25f,
                 cx + (float) Math.cos(a) * R * 0.62f, cy + (float) Math.sin(a) * R * 0.62f, p);
         p.setStrokeCap(Paint.Cap.BUTT);
@@ -108,7 +108,7 @@ public class KnobView extends View {
         p.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         p.setTextSize(10.5f * d);
         String txt = dragging && format != null ? format.of(value) : label;
-        p.setColor(dragging ? 0xFFE4572E : 0xFF2A2A2A);
+        p.setColor(dragging ? 0xFFE4572E : Theme.cur.onPanel);
         float tw = p.measureText(txt);
         if (tw > w - 2 * d) p.setTextSize(p.getTextSize() * (w - 2 * d) / tw);
         c.drawText(txt, cx, cy + R + 14 * d, p);

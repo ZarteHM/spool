@@ -32,9 +32,12 @@ import java.util.Date;
 import java.util.Locale;
 
 public class MainActivity extends Activity implements AudioEngine.Listener {
-    static final int BODY = 0xFFE9E4D8, GRAPHITE = 0xFF2A2A2A, CREAM = 0xFFE9E4D8,
-            RED = 0xFFE4572E, MINT = 0xFF7CF2C2, STONE = 0xFFCFC8B8;
+    static final int RED = 0xFFE4572E, MINT = 0xFF7CF2C2;
+    /** Couleurs du boîtier, prises dans le thème au lancement. */
+    static int BODY, GRAPHITE, CREAM, STONE, ON_STONE, ON_BODY, ON_PANEL, PANEL;
+    /** Crans des touches − et + ; un glissé sur ces touches règle la vitesse en continu. */
     static final float[] SPEEDS = {0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f};
+    static final float MIN_SPEED = 0.5f, MAX_SPEED = 2f;
 
     private AudioEngine engine;
     private DisplayView display;
@@ -44,7 +47,8 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
     private final KeyView[] cueKeys = new KeyView[3];
     private View fxPanel;
     private final Handler h = new Handler(Looper.getMainLooper());
-    private int speedIdx = 2;
+    private TextView tapeLabel;
+    private boolean pendingPunch;
     /** Vrai tant que l'écran de Spool est au premier plan (lu par le service de lecture). */
     static volatile boolean visible;
     private boolean pendingRec;
@@ -55,6 +59,14 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
             display.invalidate();
             reel.invalidate();
             refreshKeys();
+            if (engine.countInDone) { engine.countInDone = false; startRecNow(); }
+            if (engine.punchDone) {
+                engine.punchDone = false;
+                final int t = engine.punchTrack;
+                final File dir = Store.currentDir(MainActivity.this);
+                new Thread(() -> engine.saveTrack(dir, t)).start();
+                toast("Punch enregistré sur la piste " + (t + 1));
+            }
             h.postDelayed(this, 33);
         }
     };
@@ -65,23 +77,19 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         dp = getResources().getDisplayMetrics().density;
+        Theme.load(this);
+        Theme th = Theme.cur;
+        BODY = th.body; GRAPHITE = th.dark; CREAM = th.cream; STONE = th.stone;
+        ON_STONE = th.onStone; ON_BODY = th.onBody; ON_PANEL = th.onPanel; PANEL = th.panel;
         getWindow().setStatusBarColor(BODY);
         getWindow().setNavigationBarColor(BODY);
-        getWindow().getDecorView().setSystemUiVisibility(
-                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        getWindow().getDecorView().setSystemUiVisibility(th.lightBars
+                ? View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR : 0);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
-        if (AudioEngine.shared != null) {
-            // l'activité revient alors que le service jouait encore : on reprend le même moteur
-            engine = AudioEngine.shared;
-            engine.setListener(this);
-            for (int i = 0; i < SPEEDS.length; i++) if (SPEEDS[i] == engine.speed) speedIdx = i;
-        } else {
-            engine = new AudioEngine(this);
-            engine.load(getFilesDir());
-            loadState();
-            AudioEngine.shared = engine;
-        }
+        // moteur partagé : il peut déjà tourner (service en arrière-plan, widget)
+        engine = Store.engine(this);
+        engine.setListener(this);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -89,18 +97,28 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
         root.setPadding(dp(18), dp(14), dp(18), dp(18));
         root.setClipToPadding(false);
 
-        // en-tête : nom (toucher = mises à jour), import, export
+        // en-tête : nom et bande en cours (toucher = menu), import, export
         LinearLayout head = new LinearLayout(this);
         head.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout brandBox = new LinearLayout(this);
+        brandBox.setOrientation(LinearLayout.VERTICAL);
         TextView brand = new TextView(this);
-        brand.setText("spool");
-        brand.setTextColor(GRAPHITE);
+        brand.setText("spool ▾");
+        brand.setTextColor(ON_BODY);
         brand.setTextSize(20);
         brand.setLetterSpacing(0.15f);
         brand.setTypeface(android.graphics.Typeface.create("sans-serif-black", android.graphics.Typeface.NORMAL));
-        brand.setOnClickListener(v -> checkUpdates(true));
-        brand.setContentDescription("Spool v" + appVersion() + ", vérifier les mises à jour");
-        head.addView(brand, new LinearLayout.LayoutParams(0, -2, 1));
+        brandBox.addView(brand);
+        tapeLabel = new TextView(this);
+        tapeLabel.setTextColor(Theme.alpha(ON_BODY, 0xAA));
+        tapeLabel.setTextSize(11);
+        tapeLabel.setSingleLine(true);
+        tapeLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        brandBox.addView(tapeLabel);
+        brandBox.setOnClickListener(v -> showMenu());
+        brandBox.setContentDescription("Menu de Spool v" + appVersion());
+        head.addView(brandBox, new LinearLayout.LayoutParams(0, -2, 1));
+        refreshTapeLabel();
         KeyView imp = new KeyView(this, "IMPORT", GRAPHITE, CREAM, 0);
         imp.setOnClickListener(v -> pickFile());
         KeyView exp = new KeyView(this, "EXPORT", GRAPHITE, CREAM, 0);
@@ -137,18 +155,20 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
         LinearLayout r1 = row();
         for (int i = 0; i < 3; i++) {
             final int t = i;
-            trackKeys[i] = key(r1, String.valueOf(i + 1), STONE, GRAPHITE, MINT, 1);
+            trackKeys[i] = key(r1, String.valueOf(i + 1), STONE, ON_STONE, MINT, 1);
             trackKeys[i].setOnClickListener(v -> selectTrack(t));
             trackKeys[i].setOnLongClickListener(v -> { confirmClear(t); return true; });
         }
-        mixKey = key(r1, "MIX", STONE, GRAPHITE, MINT, 1);
+        mixKey = key(r1, "MIX", STONE, ON_STONE, MINT, 1);
         mixKey.setOnClickListener(v -> { engine.mix = !engine.mix; saveState(); });
+        mixKey.setOnLongClickListener(v -> { askBounce(); return true; });
         root.addView(r1, rowLp(52));
 
         // transport
         LinearLayout r2 = row();
         recKey = key(r2, "●", RED, CREAM, CREAM, 1);
         recKey.setOnClickListener(v -> rec());
+        recKey.setOnLongClickListener(v -> { punchIn(); return true; });
         playKey = key(r2, "▶", GRAPHITE, CREAM, MINT, 1.4f);
         playKey.setOnClickListener(v -> play());
         KeyView stopKey = key(r2, "■", GRAPHITE, CREAM, 0, 1);
@@ -157,9 +177,11 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
 
         // vitesse / effets
         LinearLayout r3 = row();
-        key(r3, "−", STONE, GRAPHITE, 0, 1).setOnClickListener(v -> changeSpeed(-1));
-        key(r3, "+", STONE, GRAPHITE, 0, 1).setOnClickListener(v -> changeSpeed(1));
-        revKey = key(r3, "REV", STONE, GRAPHITE, MINT, 1);
+        KeyView slow = key(r3, "−", STONE, ON_STONE, 0, 1);
+        KeyView fast = key(r3, "+", STONE, ON_STONE, 0, 1);
+        varispeed(slow, -1);
+        varispeed(fast, 1);
+        revKey = key(r3, "REV", STONE, ON_STONE, MINT, 1);
         revKey.setOnClickListener(v -> engine.reverse = !engine.reverse);
         fxKey = key(r3, "FX", GRAPHITE, CREAM, MINT, 1);
         fxKey.setOnClickListener(v -> fxPanel.setVisibility(fxPanel.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
@@ -169,14 +191,14 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
         LinearLayout r4 = row();
         for (int i = 0; i < 3; i++) {
             final int c = i;
-            cueKeys[i] = key(r4, "◆" + (i + 1), STONE, GRAPHITE, RED, 1);
+            cueKeys[i] = key(r4, "◆" + (i + 1), STONE, ON_STONE, RED, 1);
             cueKeys[i].setOnClickListener(v -> cue(c));
             cueKeys[i].setOnLongClickListener(v -> { setCue(c); return true; });
         }
-        aKey = key(r4, "A", STONE, GRAPHITE, RED, 1);
+        aKey = key(r4, "A", STONE, ON_STONE, RED, 1);
         aKey.setOnClickListener(v -> loopPoint(true));
         aKey.setOnLongClickListener(v -> { clearLoop(); return true; });
-        bKey = key(r4, "B", STONE, GRAPHITE, RED, 1);
+        bKey = key(r4, "B", STONE, ON_STONE, RED, 1);
         bKey.setOnClickListener(v -> loopPoint(false));
         bKey.setOnLongClickListener(v -> { clearLoop(); return true; });
         root.addView(r4, rowLp(48));
@@ -192,7 +214,7 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
         pnl.setOrientation(LinearLayout.VERTICAL);
         pnl.setPadding(dp(12), dp(10), dp(12), dp(10));
         android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
-        bg.setColor(0xFFDCD6C8);
+        bg.setColor(PANEL);
         bg.setCornerRadius(dp(18));
         pnl.setBackground(bg);
         pnl.setClickable(true); // ne laisse pas passer les touchers vers la bobine
@@ -218,6 +240,8 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
         pnl.addView(k1, new LinearLayout.LayoutParams(-1, 0, 1));
         LinearLayout k2 = new LinearLayout(this);
         for (int i = 3; i < 6; i++) addKnob(k2, fxKnobs[i]);
+        addKnob(k2, new KnobView(this, "MÉCA", 0, 1, 0.4f, engine.meca).format(this::pct)
+                .onChange(v -> { engine.meca = v; saveState(); }));
         pnl.addView(k2, new LinearLayout.LayoutParams(-1, 0, 1));
         loadProfiles();
         rebuildChips();
@@ -235,9 +259,9 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
         pnl.addView(k3, new LinearLayout.LayoutParams(-1, 0, 1));
 
         TextView foot = new TextView(this);
-        foot.setText("Glissez une molette vers le haut ou le bas · double-touchez pour la remettre à zéro · Spool v" + appVersion());
+        foot.setText("Glissez une molette vers le haut ou le bas · double-touchez pour la remettre à zéro · MÉCA : bruits de la machine, jamais enregistrés · Spool v" + appVersion());
         foot.setTextSize(10);
-        foot.setTextColor(0x992A2A2A);
+        foot.setTextColor(Theme.alpha(ON_PANEL, 0x99));
         foot.setGravity(Gravity.CENTER);
         pnl.addView(foot, new LinearLayout.LayoutParams(-1, -2));
         return pnl;
@@ -308,9 +332,9 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
     private void styleChip(TextView t, boolean on, boolean add) {
         android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable();
         g.setCornerRadius(dp(15));
-        if (add) { g.setColor(0x00000000); g.setStroke(dp(1), GRAPHITE); t.setTextColor(GRAPHITE); }
+        if (add) { g.setColor(0x00000000); g.setStroke(dp(1), ON_PANEL); t.setTextColor(ON_PANEL); }
         else if (on) { g.setColor(GRAPHITE); t.setTextColor(MINT); }
-        else { g.setColor(STONE); t.setTextColor(GRAPHITE); }
+        else { g.setColor(STONE); t.setTextColor(ON_STONE); }
         t.setBackground(g);
     }
 
@@ -409,7 +433,7 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
         tv.setText(t);
         tv.setTextSize(11);
         tv.setLetterSpacing(0.12f);
-        tv.setTextColor(GRAPHITE);
+        tv.setTextColor(ON_PANEL);
         tv.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
         tv.setPadding(dp(4), dp(4), 0, dp(2));
         return tv;
@@ -466,39 +490,12 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
     }
 
     // ---------- réglages sauvegardés ----------
-    private void loadState() {
-        android.content.SharedPreferences sp = getSharedPreferences("spool", MODE_PRIVATE);
-        engine.fxWow = sp.getFloat("fxWow", 0);
-        engine.fxFlutter = sp.getFloat("fxFlutter", 0);
-        engine.fxSat = sp.getFloat("fxSat", 0);
-        engine.fxHiss = sp.getFloat("fxHiss", 0);
-        engine.fxLofi = sp.getFloat("fxLofi", 0);
-        engine.fxMotor = sp.getFloat("fxMotor", 0.35f);
-        engine.mix = sp.getBoolean("mix", false);
-        for (int i = 0; i < 3; i++) {
-            engine.vol[i] = sp.getFloat("vol" + i, 1f);
-            engine.pan[i] = sp.getFloat("pan" + i, 0f);
-            for (int c = 0; c < 3; c++) {
-                int v = sp.getInt("cue" + i + "_" + c, -1);
-                engine.cues[i][c] = v < engine.tracks[i].frames() ? v : -1;
-            }
-        }
-    }
-
-    private void saveState() {
-        android.content.SharedPreferences.Editor e = getSharedPreferences("spool", MODE_PRIVATE).edit();
-        e.putFloat("fxWow", engine.fxWow).putFloat("fxFlutter", engine.fxFlutter).putFloat("fxSat", engine.fxSat)
-                .putFloat("fxHiss", engine.fxHiss).putFloat("fxLofi", engine.fxLofi).putFloat("fxMotor", engine.fxMotor)
-                .putBoolean("mix", engine.mix);
-        for (int i = 0; i < 3; i++) {
-            e.putFloat("vol" + i, engine.vol[i]).putFloat("pan" + i, engine.pan[i]);
-            for (int c = 0; c < 3; c++) e.putInt("cue" + i + "_" + c, engine.cues[i][c]);
-        }
-        e.apply();
-    }
+    private void saveState() { Store.saveState(this, engine); }
 
     // ---------- mises à jour ----------
     private Updater.Release pendingUpdate;
+    /** Envoyé par le widget : ouvrir Spool et enregistrer tout de suite. */
+    static final String ACTION_REC = "com.spool.recorder.ACTION_REC";
 
     private String appVersion() {
         try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
@@ -633,6 +630,11 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
     @SuppressWarnings("deprecation")
     private void handleIncoming(Intent in) {
         if (in == null) return;
+        if (ACTION_REC.equals(in.getAction())) {
+            setIntent(new Intent());
+            if (engine.mode != AudioEngine.REC && engine.countIn == 0) h.post(this::rec);
+            return;
+        }
         Uri u = null;
         if (Intent.ACTION_VIEW.equals(in.getAction())) u = in.getData();
         else if (Intent.ACTION_SEND.equals(in.getAction())) u = in.getParcelableExtra(Intent.EXTRA_STREAM);
@@ -667,7 +669,7 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
                                 : "Importé sur la piste " + (t + 1) + " : " + r.name);
                 });
                 engine.busy = "SAUVEGARDE";
-                engine.saveTrack(getFilesDir(), t);
+                engine.saveTrack(Store.currentDir(this), t);
             } catch (OutOfMemoryError e) {
                 h.post(() -> toast("Fichier trop long pour la mémoire disponible"));
             } catch (Exception e) {
@@ -704,7 +706,9 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
         int m = engine.mode;
         for (int i = 0; i < 3; i++) trackKeys[i].setActive(engine.current == i);
         mixKey.setActive(engine.mix);
-        recKey.setActive(m == AudioEngine.REC && (System.currentTimeMillis() / 400) % 2 == 0);
+        boolean blink = (System.currentTimeMillis() / 400) % 2 == 0;
+        recKey.setActive((m == AudioEngine.REC || engine.punchWriting) && blink
+                || (engine.countIn > 0 || engine.punch && !engine.punchWriting) && (System.currentTimeMillis() / 150) % 2 == 0);
         playKey.setActive(m == AudioEngine.PLAY);
         revKey.setActive(engine.reverse);
         fxKey.setActive(fxPanel.getVisibility() == View.VISIBLE);
@@ -729,21 +733,36 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
                 .setPositiveButton("Effacer", (dlg, w) -> {
                     engine.clear(i);
                     saveState();
-                    new File(getFilesDir(), "track" + (i + 1) + ".wav").delete();
-                    engine.saveNames(getFilesDir());
+                    new File(Store.currentDir(this), "track" + (i + 1) + ".wav").delete();
+                    engine.saveNames(Store.currentDir(this));
                 })
                 .setNegativeButton("Annuler", null)
                 .show();
     }
 
+    private boolean micAllowed() {
+        return checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+    }
+
     private void rec() {
         if (engine.mode == AudioEngine.REC) { finishRec(); return; }
+        if (engine.countIn > 0) { engine.cancelCountIn(); return; } // second appui : annule le décompte
+        if (engine.punch) { stop(); return; }
         if (engine.busy != null) return;
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        if (!micAllowed()) {
             pendingRec = true;
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
             return;
         }
+        if (engine.metroCountIn) {
+            engine.mode = AudioEngine.IDLE;
+            engine.beginCountIn(4);
+            return;
+        }
+        startRecNow();
+    }
+
+    private void startRecNow() {
         engine.mode = AudioEngine.IDLE;
         if (!engine.startRec()) toast("Micro indisponible");
     }
@@ -751,7 +770,76 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
     private void finishRec() {
         engine.stopRec();
         final int t = engine.current;
-        new Thread(() -> engine.saveTrack(getFilesDir(), t)).start();
+        final File dir = Store.currentDir(this);
+        new Thread(() -> engine.saveTrack(dir, t)).start();
+    }
+
+    // ---------- punch-in / punch-out ----------
+    private void punchIn() {
+        if (engine.mode == AudioEngine.REC || engine.punch || engine.busy != null) return;
+        if (engine.loopA < 0 || engine.loopB <= engine.loopA) {
+            toast("Punch-in : posez d'abord A et B autour du passage à refaire");
+            return;
+        }
+        if (!micAllowed()) {
+            pendingPunch = true;
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
+            return;
+        }
+        reel.stopSpin();
+        engine.cancelCountIn();
+        engine.mode = AudioEngine.IDLE;
+        if (engine.startPunch()) toast("Punch-in : la piste " + (engine.current + 1) + " est remplacée de A à B");
+        else toast("Micro indisponible");
+    }
+
+    // ---------- rebond de pistes ----------
+    private void askBounce() {
+        if (engine.mode == AudioEngine.REC || engine.punch || engine.busy != null) return;
+        int used = 0;
+        for (AudioEngine.Track t : engine.tracks) if (t.frames() > 0) used++;
+        if (used < 2) { toast("Rebond : il faut au moins deux pistes enregistrées"); return; }
+        String[] items = new String[3];
+        for (int i = 0; i < 3; i++)
+            items[i] = "Sur la piste " + (i + 1) + " (libère les deux autres)";
+        new AlertDialog.Builder(this)
+                .setTitle("Rebondir les 3 pistes")
+                .setMessage(null)
+                .setItems(items, (d, which) -> new AlertDialog.Builder(this)
+                        .setTitle("Rebondir sur la piste " + (which + 1) + " ?")
+                        .setMessage("Les 3 pistes sont mélangées (volumes et balances compris) sur la piste "
+                                + (which + 1) + ". Les deux autres sont effacées. Les effets de bande restent réglables.")
+                        .setPositiveButton("Rebondir", (d2, w) -> bounce(which))
+                        .setNegativeButton("Annuler", null)
+                        .show())
+                .setNegativeButton("Annuler", null)
+                .show();
+    }
+
+    private void bounce(final int target) {
+        engine.mode = AudioEngine.IDLE;
+        engine.busy = "REBOND";
+        final File dir = Store.currentDir(this);
+        new Thread(() -> {
+            try {
+                short[] data = engine.render(true, 0, false);
+                for (int i = 0; i < 3; i++) if (i != target) engine.clear(i);
+                engine.setTrack(target, data, data.length / 2, "Rebond 1+2+3");
+                for (int i = 0; i < 3; i++) { engine.vol[i] = 1f; engine.pan[i] = 0f; }
+                h.post(() -> {
+                    engine.current = target;
+                    engine.mix = false;
+                    saveState();
+                    toast("Pistes rebondies sur la piste " + (target + 1));
+                    if (fxPanel != null) recreate(); // remet les molettes de mixage à jour
+                });
+                for (int i = 0; i < 3; i++) engine.saveTrack(dir, i);
+            } catch (OutOfMemoryError e) {
+                h.post(() -> toast("Pas assez de mémoire pour le rebond"));
+            } finally {
+                engine.busy = null;
+            }
+        }, "spool-bounce").start();
     }
 
     private void play() {
@@ -773,51 +861,323 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
 
     private void stop() {
         reel.stopSpin();
+        if (engine.countIn > 0) { engine.cancelCountIn(); return; }
+        if (engine.punch) { engine.stopPunch(); engine.mode = AudioEngine.IDLE; return; }
         if (engine.mode == AudioEngine.REC) finishRec();
         else if (engine.mode == AudioEngine.PLAY) engine.mode = AudioEngine.IDLE;
         else engine.seek(0); // deuxième appui : retour au début
     }
 
+    /** Touche : cran suivant. */
     private void changeSpeed(int dir) {
-        speedIdx = Math.max(0, Math.min(SPEEDS.length - 1, speedIdx + dir));
-        engine.speed = SPEEDS[speedIdx];
+        float sp = engine.speed, next = sp;
+        if (dir > 0) { for (float v : SPEEDS) if (v > sp + 0.001f) { next = v; break; } }
+        else for (int i = SPEEDS.length - 1; i >= 0; i--) if (SPEEDS[i] < sp - 0.001f) { next = SPEEDS[i]; break; }
+        engine.speed = next;
     }
 
+    /** Toucher = un cran ; glisser à gauche/droite sur − ou + = vitesse continue (comme un varispeed). */
+    @SuppressWarnings("ClickableViewAccessibility")
+    private void varispeed(KeyView k, int dir) {
+        k.setOnClickListener(v -> changeSpeed(dir));
+        final float slop = dp(10), span = dp(160);
+        k.setOnTouchListener(new View.OnTouchListener() {
+            float x0; float s0; boolean drag; int lastTick;
+            @Override public boolean onTouch(View v, android.view.MotionEvent e) {
+                switch (e.getActionMasked()) {
+                    case android.view.MotionEvent.ACTION_DOWN:
+                        x0 = e.getRawX(); s0 = engine.speed; drag = false;
+                        lastTick = Math.round(s0 * 20);
+                        v.setPressed(true);
+                        return true;
+                    case android.view.MotionEvent.ACTION_MOVE: {
+                        float dx = e.getRawX() - x0;
+                        if (!drag && Math.abs(dx) > slop) {
+                            drag = true;
+                            v.getParent().requestDisallowInterceptTouchEvent(true);
+                        }
+                        if (drag) {
+                            float sp = (float) (s0 * Math.pow(2, dx / span));
+                            sp = Math.max(MIN_SPEED, Math.min(MAX_SPEED, sp));
+                            if (Math.abs(sp - 1f) < 0.02f) sp = 1f; // petit cran sur ×1
+                            engine.speed = sp;
+                            int tk = Math.round(sp * 20);
+                            if (tk != lastTick) { lastTick = tk; v.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK); }
+                        }
+                        return true;
+                    }
+                    case android.view.MotionEvent.ACTION_UP:
+                        v.setPressed(false);
+                        if (!drag) v.performClick();
+                        return true;
+                    case android.view.MotionEvent.ACTION_CANCEL:
+                        v.setPressed(false);
+                        return true;
+                }
+                return false;
+            }
+        });
+    }
+
+    // ---------- export : WAV ou AAC, puis partage ----------
     private void export() {
-        if (engine.mode == AudioEngine.REC) return;
+        if (engine.mode == AudioEngine.REC || engine.punch || engine.busy != null) return;
         final boolean mix = engine.mix;
         final int t = engine.current;
         if (engine.maxLen() == 0) { toast("Rien à exporter"); return; }
+        String what = mix ? "le mixage" : "la piste " + (t + 1);
+        new AlertDialog.Builder(this)
+                .setTitle("Exporter " + what)
+                .setItems(new String[]{"WAV · sans perte (44,1 kHz / 16 bits)", "M4A · AAC 192 kb/s, environ 7 fois plus léger"},
+                        (d, which) -> doExport(mix, t, which == 1))
+                .setNegativeButton("Annuler", null)
+                .show();
+    }
+
+    private void doExport(final boolean mix, final int t, final boolean aac) {
+        engine.busy = "EXPORT";
         new Thread(() -> {
-            short[] data = engine.render(mix, t);
-            String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
-            String name = "spool-" + (mix ? "mix" : "piste" + (t + 1)) + "-" + stamp + ".wav";
-            String where;
             try {
+                short[] data = engine.render(mix, t);
+                String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
+                String name = "spool-" + (mix ? "mix" : "piste" + (t + 1)) + "-" + stamp + (aac ? ".m4a" : ".wav");
+                String mime = aac ? "audio/mp4" : "audio/wav";
+                Exporter.Progress prog = f -> engine.busy = "EXPORT " + Math.round(f * 100) + "%";
+                Uri shareUri;
+                String where;
                 if (Build.VERSION.SDK_INT >= 29) {
                     ContentValues v = new ContentValues();
                     v.put(MediaStore.Audio.Media.DISPLAY_NAME, name);
-                    v.put(MediaStore.Audio.Media.MIME_TYPE, "audio/wav");
+                    v.put(MediaStore.Audio.Media.MIME_TYPE, mime);
                     v.put(MediaStore.Audio.Media.RELATIVE_PATH, Environment.DIRECTORY_MUSIC + "/Spool");
                     Uri u = getContentResolver().insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, v);
-                    try (OutputStream os = getContentResolver().openOutputStream(u)) {
-                        AudioEngine.writeWav(os, data, data.length / 2);
+                    if (u == null) throw new java.io.IOException("stockage indisponible");
+                    if (aac) {
+                        try (android.os.ParcelFileDescriptor fd = getContentResolver().openFileDescriptor(u, "rw")) {
+                            Exporter.writeAac(fd.getFileDescriptor(), data, data.length / 2, prog);
+                        }
+                    } else {
+                        try (OutputStream os = getContentResolver().openOutputStream(u)) {
+                            AudioEngine.writeWav(os, data, data.length / 2);
+                        }
                     }
+                    shareUri = u;
                     where = "Musique/Spool/" + name;
                 } else {
                     File dir = getExternalFilesDir(Environment.DIRECTORY_MUSIC);
                     File f = new File(dir, name);
-                    try (FileOutputStream fo = new FileOutputStream(f)) {
-                        AudioEngine.writeWav(fo, data, data.length / 2);
+                    if (aac) {
+                        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "rw")) {
+                            Exporter.writeAac(raf.getFD(), data, data.length / 2, prog);
+                        }
+                    } else {
+                        try (FileOutputStream fo = new FileOutputStream(f)) {
+                            AudioEngine.writeWav(fo, data, data.length / 2);
+                        }
                     }
+                    shareUri = ExportProvider.uriFor(f);
                     where = f.getAbsolutePath();
                 }
-                final String msg = "Exporté : " + where;
-                h.post(() -> toast(msg));
-            } catch (Exception e) {
-                h.post(() -> toast("Échec de l'export"));
+                final Uri su = shareUri;
+                final String msg = where;
+                h.post(() -> exported(msg, su, mime));
+            } catch (Exception | OutOfMemoryError e) {
+                final String m = e.getMessage();
+                h.post(() -> toast("Échec de l'export" + (m != null ? " : " + m : "")));
+            } finally {
+                engine.busy = null;
             }
-        }).start();
+        }, "spool-export").start();
+    }
+
+    private void exported(String where, Uri uri, String mime) {
+        if (isFinishing()) return;
+        new AlertDialog.Builder(this)
+                .setTitle("Exporté")
+                .setMessage(where)
+                .setPositiveButton("Partager", (d, w) -> {
+                    Intent send = new Intent(Intent.ACTION_SEND)
+                            .setType(mime)
+                            .putExtra(Intent.EXTRA_STREAM, uri)
+                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    send.setClipData(android.content.ClipData.newRawUri("", uri));
+                    try { startActivity(Intent.createChooser(send, "Partager l'export")); }
+                    catch (Exception e) { toast("Aucune app pour partager"); }
+                })
+                .setNegativeButton("OK", null)
+                .show();
+    }
+
+    // ---------- menu ----------
+    private void showMenu() {
+        String[] items = {
+                "Bandes…  (" + Store.tapeName(this, Store.currentTape(this)) + ")",
+                "Rebondir les pistes…",
+                "Métronome…",
+                "Boîtier…  (" + Theme.cur.name + ")",
+                "Vérifier les mises à jour  (v" + appVersion() + ")",
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("Spool")
+                .setItems(items, (d, which) -> {
+                    switch (which) {
+                        case 0: showTapes(); break;
+                        case 1: askBounce(); break;
+                        case 2: showMetronome(); break;
+                        case 3: showThemes(); break;
+                        default: checkUpdates(true);
+                    }
+                })
+                .show();
+    }
+
+    private void refreshTapeLabel() {
+        if (tapeLabel != null) tapeLabel.setText(Store.tapeName(this, Store.currentTape(this)));
+    }
+
+    // ---------- bandes ----------
+    private void showTapes() {
+        if (engine.mode == AudioEngine.REC || engine.punch) { toast("Arrêtez l'enregistrement d'abord"); return; }
+        final java.util.List<Store.Tape> tapes = Store.tapes(this);
+        final int cur = Store.currentTape(this);
+        String[] items = new String[tapes.size() + 3];
+        for (int i = 0; i < tapes.size(); i++)
+            items[i] = (tapes.get(i).id == cur ? "▶ " : "    ") + tapes.get(i).name;
+        int n = tapes.size();
+        items[n] = "+ Nouvelle bande";
+        items[n + 1] = "Renommer « " + Store.tapeName(this, cur) + " »";
+        items[n + 2] = "Supprimer « " + Store.tapeName(this, cur) + " »";
+        new AlertDialog.Builder(this)
+                .setTitle("Bandes")
+                .setItems(items, (d, which) -> {
+                    if (which < n) { if (tapes.get(which).id != cur) switchTape(tapes.get(which).id); }
+                    else if (which == n) askTapeName("Nouvelle bande", "Bande " + (n + 1), name -> switchTape(Store.addTape(this, name).id));
+                    else if (which == n + 1) askTapeName("Renommer la bande", Store.tapeName(this, cur), name -> {
+                        java.util.List<Store.Tape> l = Store.tapes(this);
+                        for (Store.Tape t : l) if (t.id == cur) t.name = name;
+                        Store.saveTapes(this, l);
+                        refreshTapeLabel();
+                    });
+                    else confirmDeleteTape(cur, tapes.size());
+                })
+                .setNegativeButton("Fermer", null)
+                .show();
+    }
+
+    private interface NameCb { void on(String name); }
+
+    private void askTapeName(String title, String def, NameCb cb) {
+        final android.widget.EditText in = new android.widget.EditText(this);
+        in.setSingleLine(true);
+        in.setText(def);
+        in.selectAll();
+        FrameLayout wrap = new FrameLayout(this);
+        wrap.setPadding(dp(20), dp(8), dp(20), 0);
+        wrap.addView(in);
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(wrap)
+                .setPositiveButton("OK", (d, w) -> {
+                    String nm = in.getText().toString().trim();
+                    if (!nm.isEmpty()) cb.on(nm);
+                })
+                .setNegativeButton("Annuler", null)
+                .show();
+    }
+
+    private void confirmDeleteTape(int id, int count) {
+        if (count <= 1) { toast("C'est la seule bande : effacez plutôt ses pistes (appui long sur 1, 2, 3)"); return; }
+        new AlertDialog.Builder(this)
+                .setTitle("Supprimer « " + Store.tapeName(this, id) + " » ?")
+                .setMessage("Ses 3 pistes seront supprimées définitivement.")
+                .setPositiveButton("Supprimer", (d, w) -> {
+                    Store.deleteTape(this, id);
+                    loadTape(Store.tapes(this).get(0).id);
+                })
+                .setNegativeButton("Annuler", null)
+                .show();
+    }
+
+    private void switchTape(int id) {
+        saveState();
+        loadTape(id);
+    }
+
+    /** Charge une bande (sans sauvegarder la bande quittée : ses pistes le sont déjà). */
+    private void loadTape(int id) {
+        reel.stopSpin();
+        engine.mode = AudioEngine.IDLE;
+        Store.setCurrentTape(this, id);
+        engine.resetTracks();
+        refreshTapeLabel();
+        engine.busy = "CHARGEMENT";
+        final File dir = Store.tapeDir(this, id);
+        new Thread(() -> {
+            engine.load(dir);
+            h.post(() -> {
+                Store.loadTapeState(this, engine);
+                engine.current = 0;
+                engine.busy = null;
+                recreate(); // molettes de mixage de la nouvelle bande
+            });
+        }, "spool-tape").start();
+    }
+
+    // ---------- métronome ----------
+    private void showMetronome() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(22), dp(8), dp(22), 0);
+        final TextView lbl = new TextView(this);
+        lbl.setTextSize(16);
+        final android.widget.SeekBar sb = new android.widget.SeekBar(this);
+        sb.setMax(240 - 40);
+        sb.setProgress(engine.bpm - 40);
+        lbl.setText(engine.bpm + " BPM");
+        sb.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar s, int v, boolean u) { lbl.setText((v + 40) + " BPM"); }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar s) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar s) {}
+        });
+        final android.widget.CheckBox ci = new android.widget.CheckBox(this);
+        ci.setText("Décompte de 4 temps avant ●");
+        ci.setChecked(engine.metroCountIn);
+        final android.widget.CheckBox dr = new android.widget.CheckBox(this);
+        dr.setText("Clic pendant l'enregistrement");
+        dr.setChecked(engine.metroDuringRec);
+        TextView hint = new TextView(this);
+        hint.setText("Les clics ne sont jamais enregistrés sur la piste, mais le micro peut les capter : mettez un casque.");
+        hint.setTextSize(12);
+        hint.setAlpha(0.7f);
+        box.addView(lbl);
+        box.addView(sb);
+        box.addView(ci);
+        box.addView(dr);
+        box.addView(hint);
+        new AlertDialog.Builder(this)
+                .setTitle("Métronome")
+                .setView(box)
+                .setPositiveButton("OK", (d, w) -> {
+                    engine.bpm = sb.getProgress() + 40;
+                    engine.metroCountIn = ci.isChecked();
+                    engine.metroDuringRec = dr.isChecked();
+                    saveState();
+                })
+                .setNegativeButton("Annuler", null)
+                .show();
+    }
+
+    // ---------- boîtier ----------
+    private void showThemes() {
+        String[] names = new String[Theme.ALL.length];
+        for (int i = 0; i < names.length; i++) names[i] = Theme.ALL[i].name;
+        new AlertDialog.Builder(this)
+                .setTitle("Boîtier")
+                .setSingleChoiceItems(names, Theme.index(), (d, which) -> {
+                    d.dismiss();
+                    if (which != Theme.index()) { Theme.save(this, which); recreate(); }
+                })
+                .show();
     }
 
     private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
@@ -827,11 +1187,15 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
 
     @Override
     public void onRequestPermissionsResult(int rc, String[] perms, int[] res) {
-        if (rc == 1 && res.length > 0 && res[0] == PackageManager.PERMISSION_GRANTED && pendingRec) {
+        boolean ok = res.length > 0 && res[0] == PackageManager.PERMISSION_GRANTED;
+        if (rc == 1 && ok && pendingRec) {
             pendingRec = false;
             rec();
+        } else if (rc == 1 && ok && pendingPunch) {
+            pendingPunch = false;
+            punchIn();
         } else if (rc == 1) {
-            pendingRec = false;
+            pendingRec = pendingPunch = false;
             toast("Le micro est nécessaire pour enregistrer");
         }
     }
@@ -857,9 +1221,10 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
         super.onPause();
         visible = false;
         h.removeCallbacks(tick);
-        if (engine.mode == AudioEngine.REC) finishRec();
-        if (engine.mode == AudioEngine.PLAY && !isChangingConfigurations()) {
-            // la lecture continue en arrière-plan, portée par le service
+        engine.cancelCountIn();
+        if (isChangingConfigurations()) return; // recréation (thème) : le moteur continue tel quel
+        if (engine.mode == AudioEngine.REC || engine.mode == AudioEngine.PLAY) {
+            // la lecture ou l'enregistrement continue en arrière-plan, porté par le service
             engine.setListener(null);
             try {
                 startForegroundService(new Intent(this, PlaybackService.class));
@@ -868,6 +1233,8 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
                 // démarrage refusé par le système : on coupe comme avant
             }
         }
+        if (engine.mode == AudioEngine.REC) finishRec();
+        if (engine.punch) engine.stopPunch();
         engine.shutdown();
     }
 }

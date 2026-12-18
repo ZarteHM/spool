@@ -7,11 +7,16 @@ import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.text.TextPaint;
 import android.text.TextUtils;
+import android.view.MotionEvent;
 import android.view.View;
 
 import java.util.Locale;
 
-/** Petit écran : mode, temps, piste, vitesse, forme d'onde et vu-mètre. */
+/**
+ * Petit écran : mode, temps, piste, vitesse, forme d'onde et vu-mètre.
+ * Toucher le haut de l'écran bascule entre la forme d'onde ±2 s et la piste entière ;
+ * en vue entière, toucher ou glisser sur la forme d'onde déplace la tête.
+ */
 public class DisplayView extends View {
     private static final int BG = 0xFF0F1A1C, FG = 0xFF7CF2C2, DIM = 0x447CF2C2, RED = 0xFFE4572E;
     private final AudioEngine engine;
@@ -19,6 +24,15 @@ public class DisplayView extends View {
     private final RectF rf = new RectF();
     private final float d;
     private float meter = 0;
+    private boolean full = false;
+    // géométrie de la forme d'onde, notée au dernier dessin (pour le toucher)
+    private float wTop, wBottom, wLeft, wWidth;
+    private boolean seeking;
+    private float downY;
+    // cache des crêtes de la vue entière
+    private float[] peaks = new float[0];
+    private int peaksLen = -1, peaksKey = -1;
+    private long peaksAt;
 
     public DisplayView(Context c, AudioEngine e) {
         super(c);
@@ -45,7 +59,11 @@ public class DisplayView extends View {
         p.setTextAlign(Paint.Align.LEFT);
         String ms;
         String busy = engine.busy;
+        int cnt = engine.countInBeatsLeft();
         if (busy != null) { p.setColor(blink ? FG : DIM); ms = "⟳ " + busy; }
+        else if (cnt > 0) { p.setColor(RED); ms = "◔ DÉCOMPTE " + cnt; }
+        else if (engine.punchWriting) { p.setColor(blink ? RED : 0x66E4572E); ms = "● PUNCH"; }
+        else if (engine.punch) { p.setColor(FG); ms = "▶ PUNCH…"; }
         else if (mode == AudioEngine.REC) { p.setColor(blink ? RED : 0x66E4572E); ms = "● ENREG."; }
         else if (mode == AudioEngine.PLAY) { p.setColor(FG); ms = "▶ LECTURE"; }
         else if (engine.scrubbing) { p.setColor(FG); ms = "◎ BOBINE"; }
@@ -96,8 +114,16 @@ public class DisplayView extends View {
         }
         p.setStyle(Paint.Style.FILL);
 
-        // forme d'onde (±2 s autour de la tête)
         float wy0 = y2 + 12 * d, wy1 = h - pad - 12 * d;
+        wTop = wy0; wBottom = wy1; wLeft = pad; wWidth = w - 2 * pad;
+        if (full) drawFull(c, pos, wy0, wy1, pad, w - 2 * pad);
+        else drawWindow(c, pos, w, wy0, wy1, pad);
+
+        drawMeter(c, w, h, pad);
+    }
+
+    /** Forme d'onde ±2 s autour de la tête. */
+    private void drawWindow(Canvas c, double pos, float w, float wy0, float wy1, float pad) {
         float mid = (wy0 + wy1) / 2f, amp = (wy1 - wy0) / 2f;
         float ww = w - 2 * pad;
         double window = 4.0 * AudioEngine.SR;
@@ -159,6 +185,119 @@ public class DisplayView extends View {
         p.setStrokeWidth(2 * d);
         c.drawLine(w / 2f, wy0 - 2 * d, w / 2f, wy1 + 2 * d, p);
 
+    }
+
+    /** Toute la piste (ou le mixage) : crêtes en cache, recalculées si la longueur change. */
+    private void drawFull(Canvas c, double pos, float wy0, float wy1, float pad, float ww) {
+        float mid = (wy0 + wy1) / 2f, amp = (wy1 - wy0) / 2f;
+        int cols = Math.max(1, (int) (ww / (2 * d)));
+        int ml = engine.maxLen();
+        int key = (engine.mix ? 10 : engine.current) * 100000 + cols;
+        long now = System.currentTimeMillis();
+        if (key != peaksKey || (ml != peaksLen && now - peaksAt > 300)) {
+            computePeaks(cols, ml);
+            peaksKey = key; peaksLen = ml; peaksAt = now;
+        }
+        p.setStyle(Paint.Style.FILL);
+        p.setStrokeWidth(1.4f * d);
+        double headX = ml > 0 ? pos / ml : 0;
+        for (int x = 0; x < cols && x < peaks.length; x++) {
+            float xx = pad + x * 2 * d + d;
+            float hh = Math.max(0.8f * d, (float) Math.sqrt(peaks[x]) * amp);
+            p.setColor((x + 0.5f) / cols < headX ? FG : DIM);
+            c.drawLine(xx, mid - hh, xx, mid + hh, p);
+        }
+        if (ml <= 0) return;
+        int la = engine.loopA, lb = engine.loopB;
+        if (la >= 0) {
+            float xa = pad + (float) la / ml * ww, xb = lb > la ? pad + (float) lb / ml * ww : xa;
+            if (engine.loopOn && xb > xa) {
+                p.setColor(0x26E4572E);
+                rf.set(xa, wy0 - 2 * d, xb, wy1 + 2 * d);
+                c.drawRect(rf, p);
+            }
+            p.setColor(0xAAE4572E);
+            c.drawLine(xa, wy0 - 2 * d, xa, wy1 + 2 * d, p);
+            if (lb > la) c.drawLine(xb, wy0 - 2 * d, xb, wy1 + 2 * d, p);
+        }
+        int[] cues = engine.cues[engine.current];
+        p.setTextAlign(Paint.Align.CENTER);
+        p.setTextSize(8.5f * d);
+        for (int ci = 0; ci < 3; ci++) {
+            if (cues[ci] < 0) continue;
+            float xc = pad + (float) cues[ci] / ml * ww;
+            p.setColor(FG);
+            p.setStrokeWidth(1 * d);
+            c.drawLine(xc, wy0, xc, wy1, p);
+            c.drawText("◆" + (ci + 1), xc, wy0 - 3 * d, p);
+        }
+        float hx = pad + (float) Math.min(1, headX) * ww;
+        p.setColor(RED);
+        p.setStrokeWidth(2 * d);
+        c.drawLine(hx, wy0 - 2 * d, hx, wy1 + 2 * d, p);
+        p.setTextAlign(Paint.Align.LEFT);
+        p.setTextSize(8 * d);
+        p.setColor(DIM);
+        c.drawText("PISTE ENTIÈRE", pad, wy1 + 9 * d, p);
+    }
+
+    private void computePeaks(int cols, int ml) {
+        if (peaks.length != cols) peaks = new float[cols];
+        java.util.Arrays.fill(peaks, 0);
+        if (ml <= 0) return;
+        double per = ml / (double) cols;
+        int step = Math.max(1, (int) (per / 48));
+        for (int ti = 0; ti < 3; ti++) {
+            if (!engine.mix && ti != engine.current) continue;
+            AudioEngine.Track t = engine.tracks[ti];
+            short[] dd = t.data;
+            int l = Math.min(t.len, dd.length / 2);
+            for (int x = 0; x < cols; x++) {
+                int a = (int) (x * per), b = Math.min(l, (int) ((x + 1) * per));
+                float pk = peaks[x];
+                for (int i = a; i < b; i += step) {
+                    int v = Math.max(Math.abs(dd[2 * i]), Math.abs(dd[2 * i + 1]));
+                    if (v / 32768f > pk) pk = v / 32768f;
+                }
+                peaks[x] = pk;
+            }
+        }
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent e) {
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                downY = e.getY();
+                seeking = full && downY >= wTop - 6 * d && engine.mode != AudioEngine.REC && !engine.punch;
+                if (seeking) { seekTo(e.getX()); getParent().requestDisallowInterceptTouchEvent(true); }
+                return true;
+            case MotionEvent.ACTION_MOVE:
+                if (seeking) seekTo(e.getX());
+                return true;
+            case MotionEvent.ACTION_UP:
+                if (!seeking) { full = !full; performClick(); invalidate(); }
+                seeking = false;
+                return true;
+            case MotionEvent.ACTION_CANCEL:
+                seeking = false;
+                return true;
+        }
+        return super.onTouchEvent(e);
+    }
+
+    @Override public boolean performClick() { return super.performClick(); }
+
+    private void seekTo(float x) {
+        int ml = engine.maxLen();
+        if (ml <= 0 || wWidth <= 0) return;
+        float f = Math.max(0, Math.min(1, (x - wLeft) / wWidth));
+        engine.seek(f * ml);
+        invalidate();
+    }
+
+    private void drawMeter(Canvas c, float w, float h, float pad) {
+        float ww = w - 2 * pad;
         // vu-mètre
         meter = Math.max(engine.level, meter * 0.88f);
         float my = h - pad;

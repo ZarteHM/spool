@@ -75,6 +75,48 @@ public class AudioEngine {
     public volatile int loopA = -1, loopB = -1;
     public volatile boolean loopOn = false;
 
+    // ---- bruits de mécanique (0..1) : entendus seulement, jamais enregistrés ni exportés ----
+    public volatile float meca = 0.4f;
+    private volatile int clackReq = 0;
+    /** Petit « clac » de touche. */
+    public void clack() { clackReq++; }
+
+    // ---- métronome : décompte avant l'enregistrement, clic pendant ----
+    public volatile int bpm = 100;
+    public volatile boolean metroCountIn = false, metroDuringRec = false;
+    /** Trames restantes du décompte (0 = pas de décompte en cours). */
+    public volatile int countIn = 0;
+    /** Le décompte vient de finir : l'UI doit lancer l'enregistrement. */
+    public volatile boolean countInDone = false;
+
+    public int beatFrames() { return Math.max(1, Math.round(SR * 60f / Math.max(30, bpm))); }
+
+    public void beginCountIn(int beats) {
+        countInDone = false;
+        startOutput();
+        countIn = beats * beatFrames();
+    }
+
+    public void cancelCountIn() { countIn = 0; countInDone = false; }
+
+    /** Temps restant du décompte, en battements (pour l'écran). */
+    public int countInBeatsLeft() {
+        int c = countIn;
+        return c <= 0 ? 0 : (c + beatFrames() - 1) / beatFrames();
+    }
+
+    // ---- punch-in / punch-out entre A et B ----
+    /** Punch armé (pré-roll) ou en cours. */
+    public volatile boolean punch = false;
+    /** Le micro remplace la piste en ce moment. */
+    public volatile boolean punchWriting = false;
+    /** Un punch s'est terminé : la piste punchTrack est à sauvegarder. */
+    public volatile boolean punchDone = false;
+    public volatile int punchTrack = 0;
+    private Thread punchThread;
+    private boolean punchLoopWas;
+    private float punchSpeedWas = 1f;
+
     /** Message affiché à l'écran pendant une opération longue (import…), sinon null. */
     public volatile String busy = null;
 
@@ -133,6 +175,8 @@ public class AudioEngine {
 
     public synchronized void shutdown() {
         if (mode == REC) stopRec();
+        stopPunch();
+        cancelCountIn();
         mode = IDLE;
         running = false;
         if (outThread != null) {
@@ -175,7 +219,10 @@ public class AudioEngine {
         float[] fr = new float[2];
         float[] tg = new float[2];
         FxChain fx = new FxChain();
+        Mechanics mech = new Mechanics();
         double rate = 0;
+        int lastClack = clackReq;
+        int metroPhase = 0, metroBeat = 0, lastMode = IDLE;
         while (running) {
             int m = mode;
             double p = pos;
@@ -183,8 +230,17 @@ public class AudioEngine {
             if (!Double.isNaN(sr)) { p = sr; seekReq = Double.NaN; rate = 0; }
             boolean scrub = scrubbing && m != REC;
             int cur = current;
-            boolean mx = mix;
+            boolean pun = punch, punW = punchWriting;
+            // pendant un punch on entend toutes les pistes, sauf celle qu'on remplace
+            boolean mx = mix || pun;
             int ml = maxLen();
+            if (m == REC && lastMode != REC) { metroPhase = 0; metroBeat = 0; }
+            lastMode = m;
+            int cq = clackReq;
+            if (cq != lastClack) { lastClack = cq; if (m != REC) mech.clack(); }
+            float mc = meca;
+            int beat = beatFrames();
+            boolean clicks = m == REC && metroDuringRec;
             float peak = 0;
             FxChain.Params fp = fxParams();
             float motor = fxMotor;
@@ -224,6 +280,7 @@ public class AudioEngine {
                         // la bande qui ralentit s'éteint
                         float g = moving;
                         if (mx) for (int i = 0; i < 3; i++) {
+                            if (punW && i == cur) continue;
                             trackGains(i, 0.7f * g, tg);
                             tracks[i].mixInto(p, tg[0], tg[1], fr);
                         } else {
@@ -241,10 +298,25 @@ public class AudioEngine {
                 }
                 fx.process(fr, moving, fp);
                 for (int c = 0; c < 2; c++) {
-                    float s = fr[c];
-                    if (s > 1f) s = 1f; else if (s < -1f) s = -1f;
-                    float a = Math.abs(s);
+                    float a = Math.abs(fr[c]);
                     if (a > peak) peak = a;
+                }
+                // ce qui suit ne passe ni par le vu-mètre ni par l'export
+                float extra = 0;
+                if (m != REC) extra += mech.next(mc, m == PLAY && !scrub ? Math.min(1f, (float) Math.abs(rate)) : 0f,
+                        scrub ? (float) Math.min(1.0, Math.abs(rate) / 2) : 0f);
+                int ci = countIn;
+                if (ci > 0) {
+                    if (ci % beat == 0) mech.click(ci == 4 * beat);
+                    if (--countIn == 0) countInDone = true;
+                } else if (clicks) {
+                    if (metroPhase % beat == 0) mech.click(metroBeat++ % 4 == 0);
+                    metroPhase++;
+                }
+                extra += mech.nextClick();
+                for (int c = 0; c < 2; c++) {
+                    float s = fr[c] + extra;
+                    if (s > 1f) s = 1f; else if (s < -1f) s = -1f;
                     buf[2 * k + c] = (short) (s * 32767);
                 }
             }
@@ -268,6 +340,7 @@ public class AudioEngine {
     // ---------- enregistrement (micro mono, copié sur G et D) ----------
     public synchronized boolean startRec() {
         if (mode == REC) return true;
+        if (punch) return false;
         double sr = seekReq;
         if (!Double.isNaN(sr)) { pos = sr; seekReq = Double.NaN; }
         final int startAt = (int) pos;
@@ -318,6 +391,106 @@ public class AudioEngine {
         seekReq = pos;
     }
 
+    /**
+     * Punch-in : lecture 2 s avant A (pistes des autres audibles), le micro remplace la piste
+     * courante de A à B avec un fondu de 10 ms aux raccords, puis la lecture continue.
+     */
+    public synchronized boolean startPunch() {
+        if (mode == REC || punch) return false;
+        final int a = loopA, b = loopB;
+        if (a < 0 || b <= a) return false;
+        final int cur = current;
+        int minBuf = AudioRecord.getMinBufferSize(SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        final AudioRecord ar;
+        try {
+            ar = new AudioRecord(MediaRecorder.AudioSource.MIC, SR, AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT, Math.max(minBuf, 8192));
+            if (ar.getState() != AudioRecord.STATE_INITIALIZED) { ar.release(); return false; }
+            ar.startRecording();
+        } catch (SecurityException | IllegalStateException e) {
+            return false;
+        }
+        punchLoopWas = loopOn;
+        punchSpeedWas = speed;
+        loopOn = false;
+        reverse = false;
+        speed = 1f;
+        punchTrack = cur;
+        punchDone = false;
+        punchWriting = false;
+        punch = true;
+        seek(Math.max(0, a - 2 * SR));
+        startOutput();
+        mode = PLAY;
+        punchThread = new Thread(() -> {
+            Track t = tracks[cur];
+            short[] b2 = new short[512];
+            int wp = -1;
+            final int fade = SR / 100;
+            while (punch && mode == PLAY) {
+                int n = ar.read(b2, 0, b2.length);
+                if (n <= 0) continue;
+                if (wp < 0) {
+                    if ((int) pos < a) continue;
+                    wp = a;
+                    punchWriting = true;
+                }
+                int cnt = Math.min(n, b - wp);
+                t.ensure(wp + cnt);
+                short[] d = t.data;
+                int oldLen = t.len;
+                float pk = 0;
+                for (int i = 0; i < cnt; i++) {
+                    int k = wp + i;
+                    float g = Math.min(1f, Math.min((k - a) / (float) fade, (b - k) / (float) fade));
+                    float oL = k < oldLen ? d[2 * k] : 0, oR = k < oldLen ? d[2 * k + 1] : 0;
+                    d[2 * k] = (short) (oL * (1 - g) + b2[i] * g);
+                    d[2 * k + 1] = (short) (oR * (1 - g) + b2[i] * g);
+                    float av = Math.abs(b2[i] / 32768f);
+                    if (av > pk) pk = av;
+                }
+                wp += cnt;
+                if (wp > t.len) t.len = wp;
+                level = Math.max(pk, level * 0.7f);
+                if (wp >= b) break;
+            }
+            punchWriting = false;
+            try { ar.stop(); } catch (IllegalStateException ignored) {}
+            ar.release();
+            speed = punchSpeedWas;
+            loopOn = punchLoopWas;
+            if (wp > a) punchDone = true;
+            punch = false;
+        }, "spool-punch");
+        punchThread.start();
+        return true;
+    }
+
+    public synchronized void stopPunch() {
+        if (!punch && punchThread == null) return;
+        punch = false;
+        if (punchThread != null) {
+            try { punchThread.join(1000); } catch (InterruptedException ignored) {}
+            punchThread = null;
+        }
+    }
+
+    /** Vide les 3 pistes (changement de bande). */
+    public void resetTracks() {
+        mode = IDLE;
+        for (int i = 0; i < 3; i++) {
+            Track t = tracks[i];
+            synchronized (t) { t.len = 0; t.data = new short[SR * 2 * 10]; }
+            names[i] = null;
+            cues[i][0] = cues[i][1] = cues[i][2] = -1;
+            vol[i] = 1f;
+            pan[i] = 0f;
+        }
+        loopOn = false;
+        loopA = loopB = -1;
+        seek(0);
+    }
+
     public void clear(int i) {
         setTrack(i, new short[SR * 2 * 10], 0, null);
     }
@@ -360,7 +533,10 @@ public class AudioEngine {
      * Rendu pour l'export : piste seule ou mixage, avec volumes, balances et effets de bande,
      * à vitesse ×1, comme on l'entend en lecture.
      */
-    public short[] render(boolean mixdown, int track) {
+    public short[] render(boolean mixdown, int track) { return render(mixdown, track, true); }
+
+    /** withFx = faux : rebond de pistes (volumes et balances seulement, les effets restent en lecture). */
+    public short[] render(boolean mixdown, int track, boolean withFx) {
         int ml = 0;
         if (mixdown) for (Track t : tracks) ml = Math.max(ml, t.frames());
         else ml = tracks[track].frames();
@@ -379,13 +555,13 @@ public class AudioEngine {
                 trackGains(track, 1f, tg);
                 tracks[track].mixInto(p, tg[0], tg[1], fr);
             }
-            fx.process(fr, 1f, fp);
+            if (withFx) fx.process(fr, 1f, fp);
             for (int c = 0; c < 2; c++) {
                 float v = Math.max(-1f, Math.min(1f, fr[c]));
                 out[o * 2 + c] = (short) (v * 32767);
             }
             o++;
-            p += fx.rateMod(fp);
+            p += withFx ? fx.rateMod(fp) : 1;
         }
         return o == ml ? out : Arrays.copyOf(out, o * 2);
     }

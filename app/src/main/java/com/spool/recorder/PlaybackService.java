@@ -1,5 +1,6 @@
 package com.spool.recorder;
 
+import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -9,6 +10,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.graphics.drawable.Icon;
 import android.media.AudioAttributes;
@@ -21,10 +23,13 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 
+import java.io.File;
+
 /**
- * Garde la lecture en vie quand Spool passe en arrière-plan : notification avec
- * lecture/pause et arrêt, contrôles de l'écran verrouillé et des écouteurs.
- * L'activité le démarre en quittant l'écran pendant une lecture et l'arrête en revenant.
+ * Garde la lecture ou l'enregistrement en vie quand Spool passe en arrière-plan :
+ * notification (lecture/pause, arrêter), contrôles de l'écran verrouillé et des écouteurs.
+ * L'activité le démarre en quittant l'écran pendant une lecture ou une prise et l'arrête
+ * en revenant ; le widget peut aussi le lancer pour jouer la bande sans ouvrir l'app.
  */
 public class PlaybackService extends Service {
     static final String ACTION_TOGGLE = "com.spool.recorder.TOGGLE";
@@ -47,6 +52,7 @@ public class PlaybackService extends Service {
     private final Runnable watch = new Runnable() {
         @Override public void run() {
             if (engine != null && engine.mode != lastMode) refresh();
+            savePunch();
             h.postDelayed(this, 400);
         }
     };
@@ -64,7 +70,7 @@ public class PlaybackService extends Service {
     public void onCreate() {
         super.onCreate();
         running = true;
-        engine = AudioEngine.shared;
+        engine = AudioEngine.shared; // peut être null si le widget lance le service à froid
         am = (AudioManager) getSystemService(AUDIO_SERVICE);
         NotificationManager nm = getSystemService(NotificationManager.class);
         NotificationChannel ch = new NotificationChannel(CHANNEL, "Lecture", NotificationManager.IMPORTANCE_LOW);
@@ -96,7 +102,7 @@ public class PlaybackService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         // toujours passer au premier plan d'abord : le système l'exige après startForegroundService
         goForeground();
-        if (engine == null) { stopAll(); return START_NOT_STICKY; }
+        if (engine == null) engine = Store.engine(this); // charge la bande, une fois au premier plan
         String a = intent != null ? intent.getAction() : null;
         if (ACTION_DETACH.equals(a) || (a == null && MainActivity.visible)) {
             // retour dans l'app (même très rapide) : elle pilote à nouveau la lecture
@@ -105,7 +111,10 @@ public class PlaybackService extends Service {
             return START_NOT_STICKY;
         }
         if (ACTION_TOGGLE.equals(a)) {
-            if (engine.mode == AudioEngine.PLAY) pause(); else play();
+            if (engine.mode == AudioEngine.REC) { stopAll(); return START_NOT_STICKY; }
+            if (engine.mode == AudioEngine.PLAY) pause();
+            else if (!engine.startPlay()) { stopAll(); return START_NOT_STICKY; } // bande vide
+            else refresh();
         } else if (ACTION_STOP.equals(a)) {
             stopAll();
             return START_NOT_STICKY;
@@ -127,16 +136,41 @@ public class PlaybackService extends Service {
         refresh();
     }
 
-    /** Arrêt depuis la notification : on coupe le son et on retire la notification. */
+    /** Arrêt depuis la notification : on coupe le son, on sauvegarde une prise en cours, on retire la notification. */
     private void stopAll() {
-        if (engine != null) engine.shutdown();
+        if (engine != null) {
+            final File dir = Store.currentDir(this);
+            if (engine.mode == AudioEngine.REC) {
+                engine.stopRec();
+                final int t = engine.current;
+                new Thread(() -> engine.saveTrack(dir, t)).start();
+            }
+            if (engine.punch) engine.stopPunch();
+            savePunch();
+            engine.shutdown();
+        }
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
     }
 
+    private void savePunch() {
+        if (engine == null || !engine.punchDone) return;
+        engine.punchDone = false;
+        final int t = engine.punchTrack;
+        final File dir = Store.currentDir(this);
+        new Thread(() -> engine.saveTrack(dir, t)).start();
+    }
+
+    private boolean usesMic() {
+        return engine != null && (engine.mode == AudioEngine.REC || engine.punch)
+                && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+    }
+
     private void goForeground() {
         Notification n = build();
-        if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+        if (Build.VERSION.SDK_INT >= 30 && usesMic())
+            startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK | ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+        else if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
         else startForeground(NOTIF_ID, n);
     }
 
@@ -155,6 +189,8 @@ public class PlaybackService extends Service {
 
     private String title() {
         if (engine == null) return "Spool";
+        if (engine.mode == AudioEngine.REC) return "Enregistrement · piste " + (engine.current + 1);
+        if (engine.punch) return "Punch-in · piste " + (engine.current + 1);
         if (engine.mix) return "Mixage des 3 pistes";
         String n = engine.names[engine.current];
         return "Piste " + (engine.current + 1) + (n != null && !n.isEmpty() ? " · " + n : "");
@@ -162,6 +198,7 @@ public class PlaybackService extends Service {
 
     private Notification build() {
         boolean playing = engine != null && engine.mode == AudioEngine.PLAY;
+        boolean rec = engine != null && engine.mode == AudioEngine.REC;
         int fl = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
         PendingIntent open = PendingIntent.getActivity(this, 0,
                 new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), fl);
@@ -169,6 +206,22 @@ public class PlaybackService extends Service {
                 new Intent(this, PlaybackService.class).setAction(ACTION_TOGGLE), fl);
         PendingIntent stop = PendingIntent.getService(this, 2,
                 new Intent(this, PlaybackService.class).setAction(ACTION_STOP), fl);
+        if (rec) {
+            long ms = (long) (engine.pos * 1000 / AudioEngine.SR);
+            return new Notification.Builder(this, CHANNEL)
+                    .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                    .setContentTitle(title())
+                    .setContentText("Le micro enregistre · touchez pour revenir à Spool")
+                    .setContentIntent(open)
+                    .setOngoing(true)
+                    .setUsesChronometer(true)
+                    .setWhen(System.currentTimeMillis() - ms)
+                    .setShowWhen(true)
+                    .setVisibility(Notification.VISIBILITY_PUBLIC)
+                    .addAction(new Notification.Action.Builder(Icon.createWithResource(this,
+                            android.R.drawable.ic_menu_close_clear_cancel), "Arrêter et sauvegarder", stop).build())
+                    .build();
+        }
         return new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(playing ? android.R.drawable.ic_media_play : android.R.drawable.ic_media_pause)
                 .setContentTitle(title())
@@ -192,7 +245,7 @@ public class PlaybackService extends Service {
     @Override
     public void onTaskRemoved(Intent rootIntent) {
         // app balayée des récentes : on continue si ça joue, sinon on libère tout
-        if (engine == null || engine.mode != AudioEngine.PLAY) stopAll();
+        if (engine == null || engine.mode == AudioEngine.IDLE) stopAll();
     }
 
     @Override

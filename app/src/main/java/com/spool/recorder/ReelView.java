@@ -86,7 +86,7 @@ public class ReelView extends View {
 
         // plateau
         p.setStyle(Paint.Style.FILL);
-        p.setColor(0xFFD8D1C1);
+        p.setColor(Theme.cur.plate);
         c.drawCircle(cx, cy, R, p);
         p.setStyle(Paint.Style.STROKE);
         p.setStrokeWidth(2 * d);
@@ -94,7 +94,7 @@ public class ReelView extends View {
         c.drawCircle(cx, cy, R - 1 * d, p);
 
         // graduations fixes
-        p.setColor(0xFF2A2A2A);
+        p.setColor(Theme.cur.onPlate);
         for (int i = 0; i < 72; i++) {
             double a = i * Math.PI * 2 / 72;
             float r0 = R * (i % 6 == 0 ? 0.905f : 0.935f), r1 = R * 0.965f;
@@ -110,7 +110,7 @@ public class ReelView extends View {
             rf.set(cx - ar, cy - ar, cx + ar, cy + ar);
             p.setStrokeWidth(4 * d);
             p.setStrokeCap(Paint.Cap.ROUND);
-            p.setColor(0x33000000);
+            p.setColor(Theme.alpha(Theme.cur.onPlate, 0x33));
             c.drawArc(rf, -90, 360, false, p);
             p.setColor(0xFFE4572E);
             c.drawArc(rf, -90, 360 * frac, false, p);
@@ -153,7 +153,7 @@ public class ReelView extends View {
         c.drawCircle(cx, cy - flange * 0.88f, 5 * d, p);
 
         // moyeu
-        p.setColor(0xFFE9E4D8);
+        p.setColor(Theme.cur.cream);
         c.drawCircle(cx, cy, R * 0.3f, p);
         p.setColor(0xFF262626);
         for (int i = 0; i < 3; i++) {
@@ -177,7 +177,7 @@ public class ReelView extends View {
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
-        if (engine.mode == AudioEngine.REC) return false;
+        if (engine.mode == AudioEngine.REC || engine.punch) return false;
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 lastAngle = angleOf(e);

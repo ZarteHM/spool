@@ -38,6 +38,8 @@ public class KeyView extends View {
     @Override
     public boolean performClick() {
         performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+        AudioEngine e = AudioEngine.shared;
+        if (e != null) e.clack();
         return super.performClick();
     }
 
