@@ -16,35 +16,46 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.Arrays;
 
-/** Moteur "bande" : 3 pistes mono 16 bits, lecture à vitesse variable et scrub à la bobine. */
+/** Moteur "bande" : 3 pistes stéréo 16 bits, lecture à vitesse variable et scrub à la bobine. */
 public class AudioEngine {
     public static final int SR = 44100;
     public static final int IDLE = 0, PLAY = 1, REC = 2;
 
     public interface Listener { void onTapeEnd(); }
 
+    /** Piste stéréo entrelacée (G, D, G, D…) ; len est en trames. */
     public static class Track {
-        volatile short[] data = new short[SR * 20];
+        volatile short[] data = new short[SR * 2 * 10];
         volatile int len = 0;
 
-        synchronized void ensure(int n) {
-            if (n > data.length) data = Arrays.copyOf(data, Math.max(n, data.length * 2));
+        synchronized void ensure(int frames) {
+            if (frames * 2 > data.length)
+                data = Arrays.copyOf(data, Math.max(frames * 2, data.length * 2));
         }
 
-        float get(double p) {
+        int frames() { return Math.min(len, data.length / 2); }
+
+        /** Lit la trame à la position p (interpolée) et l'ajoute à out[0..1] avec un gain. */
+        void mixInto(double p, float gain, float[] out) {
             short[] d = data;
-            int l = len;
+            int l = Math.min(len, d.length / 2);
             int i = (int) Math.floor(p);
-            if (i < 0 || i >= l) return 0f;
-            if (i + 1 >= l) return d[i] / 32768f;
-            double f = p - i;
-            return (float) ((d[i] * (1 - f) + d[i + 1] * f) / 32768.0);
+            if (i < 0 || i >= l) return;
+            int j = i + 1 < l ? i + 1 : i;
+            float f = (float) (p - i);
+            float L = d[2 * i] * (1 - f) + d[2 * j] * f;
+            float R = d[2 * i + 1] * (1 - f) + d[2 * j + 1] * f;
+            out[0] += L / 32768f * gain;
+            out[1] += R / 32768f * gain;
         }
     }
 
     public final Track[] tracks = {new Track(), new Track(), new Track()};
+    public final String[] names = new String[3];
     public volatile int mode = IDLE;
     public volatile int current = 0;
     public volatile boolean mix = false;
@@ -54,6 +65,8 @@ public class AudioEngine {
     public volatile boolean scrubbing = false;
     public volatile double scrubTarget = 0;
     public volatile float level = 0;
+    /** Message affiché à l'écran pendant une opération longue (import…), sinon null. */
+    public volatile String busy = null;
 
     private volatile double seekReq = Double.NaN;
     private volatile boolean running = false;
@@ -63,9 +76,9 @@ public class AudioEngine {
     public AudioEngine(Listener l) { listener = l; }
 
     public int maxLen() {
-        if (!mix) return tracks[current].len;
+        if (!mix) return tracks[current].frames();
         int m = 0;
-        for (Track t : tracks) m = Math.max(m, t.len);
+        for (Track t : tracks) m = Math.max(m, t.frames());
         return m;
     }
 
@@ -102,7 +115,7 @@ public class AudioEngine {
     }
 
     private void outLoop() {
-        int minBuf = AudioTrack.getMinBufferSize(SR, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        int minBuf = AudioTrack.getMinBufferSize(SR, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
         AudioTrack at = new AudioTrack.Builder()
                 .setAudioAttributes(new AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -110,14 +123,15 @@ public class AudioEngine {
                 .setAudioFormat(new AudioFormat.Builder()
                         .setSampleRate(SR)
                         .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-                .setBufferSizeInBytes(Math.max(minBuf, 2048))
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
+                .setBufferSizeInBytes(Math.max(minBuf, 4096))
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                 .build();
         at.play();
         final int N = 256;
-        short[] buf = new short[N];
+        short[] buf = new short[N * 2];
+        float[] fr = new float[2];
         double rate = 0;
         while (running) {
             int m = mode;
@@ -130,15 +144,12 @@ public class AudioEngine {
             int ml = maxLen();
             float peak = 0;
             for (int k = 0; k < N; k++) {
-                float s = 0;
+                fr[0] = 0; fr[1] = 0;
                 if (m == REC) {
                     rate = 0;
-                    if (mx) {
-                        for (int i = 0; i < 3; i++) if (i != cur) s += tracks[i].get(p) * 0.7f;
-                    }
+                    if (mx) for (int i = 0; i < 3; i++) if (i != cur) tracks[i].mixInto(p, 0.7f, fr);
                 } else {
-                    double target;
-                    double smooth;
+                    double target, smooth;
                     if (scrub) {
                         double gap = scrubTarget - p;
                         target = Math.max(-8, Math.min(8, gap / (SR * 0.035)));
@@ -152,20 +163,21 @@ public class AudioEngine {
                     }
                     rate += (target - rate) * smooth;
                     if (Math.abs(rate) > 1e-5) {
-                        if (mx) {
-                            for (int i = 0; i < 3; i++) s += tracks[i].get(p) * 0.7f;
-                        } else {
-                            s = tracks[cur].get(p);
-                        }
-                        s *= (float) Math.min(1.0, Math.abs(rate) * 3.0); // la bande qui ralentit s'éteint
+                        // la bande qui ralentit s'éteint
+                        float g = (float) Math.min(1.0, Math.abs(rate) * 3.0);
+                        if (mx) for (int i = 0; i < 3; i++) tracks[i].mixInto(p, 0.7f * g, fr);
+                        else tracks[cur].mixInto(p, g, fr);
                         p += rate;
                         if (p < 0) { p = 0; rate = 0; }
                     }
                 }
-                if (s > 1f) s = 1f; else if (s < -1f) s = -1f;
-                float a = Math.abs(s);
-                if (a > peak) peak = a;
-                buf[k] = (short) (s * 32767);
+                for (int c = 0; c < 2; c++) {
+                    float s = fr[c];
+                    if (s > 1f) s = 1f; else if (s < -1f) s = -1f;
+                    float a = Math.abs(s);
+                    if (a > peak) peak = a;
+                    buf[2 * k + c] = (short) (s * 32767);
+                }
             }
             if (m != REC) {
                 if (Double.isNaN(seekReq)) pos = p;
@@ -178,13 +190,13 @@ public class AudioEngine {
                 }
             }
             if (m != REC || mx) level = Math.max(peak, level * 0.85f);
-            at.write(buf, 0, N);
+            at.write(buf, 0, buf.length);
         }
         at.stop();
         at.release();
     }
 
-    // ---------- enregistrement ----------
+    // ---------- enregistrement (micro mono, copié sur G et D) ----------
     public synchronized boolean startRec() {
         if (mode == REC) return true;
         double sr = seekReq;
@@ -201,6 +213,7 @@ public class AudioEngine {
         } catch (SecurityException | IllegalStateException e) {
             return false;
         }
+        if (names[cur] == null) names[cur] = "Enregistrement";
         mode = REC;
         recThread = new Thread(() -> {
             Track t = tracks[cur];
@@ -210,7 +223,8 @@ public class AudioEngine {
                 int n = ar.read(b, 0, b.length);
                 if (n <= 0) continue;
                 t.ensure(p + n);
-                System.arraycopy(b, 0, t.data, p, n);
+                short[] d = t.data;
+                for (int i = 0; i < n; i++) { d[2 * (p + i)] = b[i]; d[2 * (p + i) + 1] = b[i]; }
                 p += n;
                 if (p > t.len) t.len = p;
                 pos = p;
@@ -236,23 +250,35 @@ public class AudioEngine {
     }
 
     public void clear(int i) {
+        setTrack(i, new short[SR * 2 * 10], 0, null);
+    }
+
+    /** Remplace le contenu d'une piste (import de fichier, effacement). */
+    public void setTrack(int i, short[] stereo, int frames, String name) {
+        if (i == current || mix) mode = IDLE;
         Track t = tracks[i];
-        synchronized (t) { t.len = 0; t.data = new short[SR * 20]; }
+        synchronized (t) {
+            t.len = 0;          // d'abord vider, pour que la lecture ne dépasse jamais le tableau
+            t.data = stereo;
+            t.len = frames;
+        }
+        names[i] = name;
         if (i == current || mix) seek(0);
     }
 
     // ---------- fichiers WAV ----------
-    public static void writeWav(OutputStream os, short[] d, int len) throws IOException {
+    public static void writeWav(OutputStream os, short[] d, int frames) throws IOException {
         OutputStream o = new BufferedOutputStream(os, 1 << 16);
         ByteBuffer h = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN);
-        int dataBytes = len * 2;
+        int dataBytes = frames * 4;
         h.put("RIFF".getBytes()).putInt(36 + dataBytes).put("WAVE".getBytes())
-                .put("fmt ".getBytes()).putInt(16).putShort((short) 1).putShort((short) 1)
-                .putInt(SR).putInt(SR * 2).putShort((short) 2).putShort((short) 16)
+                .put("fmt ".getBytes()).putInt(16).putShort((short) 1).putShort((short) 2)
+                .putInt(SR).putInt(SR * 4).putShort((short) 4).putShort((short) 16)
                 .put("data".getBytes()).putInt(dataBytes);
         o.write(h.array());
         ByteBuffer bb = ByteBuffer.allocate(8192).order(ByteOrder.LITTLE_ENDIAN);
-        for (int i = 0; i < len; i++) {
+        int n = frames * 2;
+        for (int i = 0; i < n; i++) {
             bb.putShort(d[i]);
             if (!bb.hasRemaining()) { o.write(bb.array(), 0, bb.position()); bb.clear(); }
         }
@@ -260,18 +286,18 @@ public class AudioEngine {
         o.flush();
     }
 
-    /** Copie la piste (ou le mixage des 3 pistes) dans un tableau. */
+    /** Copie la piste (ou le mixage des 3 pistes) en stéréo entrelacée. */
     public short[] render(boolean mixdown, int track) {
         if (!mixdown) {
             Track t = tracks[track];
-            return Arrays.copyOf(t.data, t.len);
+            return Arrays.copyOf(t.data, t.frames() * 2);
         }
         int ml = 0;
-        for (Track t : tracks) ml = Math.max(ml, t.len);
-        short[] out = new short[ml];
-        for (int i = 0; i < ml; i++) {
+        for (Track t : tracks) ml = Math.max(ml, t.frames());
+        short[] out = new short[ml * 2];
+        for (int i = 0; i < ml * 2; i++) {
             int s = 0;
-            for (Track t : tracks) if (i < t.len) s += t.data[i];
+            for (Track t : tracks) if (i < t.frames() * 2) s += t.data[i];
             s = (int) (s * 0.7f);
             out[i] = (short) Math.max(-32768, Math.min(32767, s));
         }
@@ -281,27 +307,56 @@ public class AudioEngine {
     public void saveTrack(File dir, int i) {
         Track t = tracks[i];
         File f = new File(dir, "track" + (i + 1) + ".wav");
-        if (t.len == 0) { f.delete(); return; }
-        short[] copy = Arrays.copyOf(t.data, t.len);
-        try (FileOutputStream fo = new FileOutputStream(f)) {
-            writeWav(fo, copy, copy.length);
-        } catch (IOException ignored) {}
+        short[] d = t.data;
+        int frames = Math.min(t.len, d.length / 2);
+        if (frames == 0) f.delete();
+        else {
+            try (FileOutputStream fo = new FileOutputStream(f)) {
+                writeWav(fo, d, frames);
+            } catch (IOException ignored) {}
+        }
+        saveNames(dir);
+    }
+
+    public synchronized void saveNames(File dir) {
+        StringBuilder sb = new StringBuilder();
+        for (String n : names) sb.append(n == null ? "" : n.replace('\n', ' ')).append('\n');
+        try { Files.write(new File(dir, "names.txt").toPath(), sb.toString().getBytes(StandardCharsets.UTF_8)); }
+        catch (IOException ignored) {}
     }
 
     public void load(File dir) {
+        try {
+            String[] ln = new String(Files.readAllBytes(new File(dir, "names.txt").toPath()),
+                    StandardCharsets.UTF_8).split("\n", -1);
+            for (int i = 0; i < 3 && i < ln.length; i++) names[i] = ln[i].isEmpty() ? null : ln[i];
+        } catch (IOException ignored) {}
         for (int i = 0; i < 3; i++) {
             File f = new File(dir, "track" + (i + 1) + ".wav");
             if (!f.exists() || f.length() <= 44) continue;
             try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(f), 1 << 16))) {
-                in.skipBytes(44);
-                int n = (int) ((f.length() - 44) / 2);
-                byte[] raw = new byte[n * 2];
+                byte[] hdr = new byte[44];
+                in.readFully(hdr);
+                int ch = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN).getShort(22);
+                int samples = (int) ((f.length() - 44) / 2);
+                byte[] raw = new byte[samples * 2];
                 in.readFully(raw);
-                short[] d = new short[Math.max(n, SR * 20)];
-                ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(d, 0, n);
-                tracks[i].data = d;
-                tracks[i].len = n;
-            } catch (IOException ignored) {}
+                short[] s = new short[samples];
+                ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(s);
+                short[] st;
+                int frames;
+                if (ch == 1) { // anciens fichiers mono (v1.0)
+                    frames = samples;
+                    st = new short[frames * 2];
+                    for (int k = 0; k < frames; k++) { st[2 * k] = s[k]; st[2 * k + 1] = s[k]; }
+                } else {
+                    frames = samples / 2;
+                    st = s;
+                }
+                tracks[i].data = st;
+                tracks[i].len = frames;
+                if (names[i] == null) names[i] = "Enregistrement";
+            } catch (IOException | OutOfMemoryError ignored) {}
         }
     }
 }

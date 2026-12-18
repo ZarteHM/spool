@@ -5,6 +5,8 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.text.TextPaint;
+import android.text.TextUtils;
 import android.view.View;
 
 import java.util.Locale;
@@ -13,7 +15,7 @@ import java.util.Locale;
 public class DisplayView extends View {
     private static final int BG = 0xFF0F1A1C, FG = 0xFF7CF2C2, DIM = 0x447CF2C2, RED = 0xFFE4572E;
     private final AudioEngine engine;
-    private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final TextPaint p = new TextPaint(Paint.ANTI_ALIAS_FLAG);
     private final RectF rf = new RectF();
     private final float d;
     private float meter = 0;
@@ -42,15 +44,21 @@ public class DisplayView extends View {
         p.setTextSize(12 * d);
         p.setTextAlign(Paint.Align.LEFT);
         String ms;
-        if (mode == AudioEngine.REC) { p.setColor(blink ? RED : 0x66E4572E); ms = "● ENREG."; }
+        String busy = engine.busy;
+        if (busy != null) { p.setColor(blink ? FG : DIM); ms = "⟳ " + busy; }
+        else if (mode == AudioEngine.REC) { p.setColor(blink ? RED : 0x66E4572E); ms = "● ENREG."; }
         else if (mode == AudioEngine.PLAY) { p.setColor(FG); ms = "▶ LECTURE"; }
         else if (engine.scrubbing) { p.setColor(FG); ms = "◎ BOBINE"; }
         else { p.setColor(FG); ms = "■ ARRÊT"; }
         float y1 = pad + 12 * d;
         c.drawText(ms, pad, y1, p);
+        float msW = p.measureText(ms);
         p.setColor(FG);
         p.setTextAlign(Paint.Align.RIGHT);
-        String tr = "PISTE " + (engine.current + 1) + (engine.mix ? " + MIX" : "");
+        String nm = engine.names[engine.current];
+        String tr = (engine.mix ? "MIX · " : "") + (engine.current + 1) + " · " + (nm == null ? "vide" : nm);
+        float avail = w - 2 * pad - msW - 16 * d;
+        tr = TextUtils.ellipsize(tr, p, Math.max(0, avail), TextUtils.TruncateAt.END).toString();
         c.drawText(tr, w - pad, y1, p);
 
         // temps
@@ -59,7 +67,14 @@ public class DisplayView extends View {
         p.setTextAlign(Paint.Align.LEFT);
         p.setTextSize(34 * d);
         float y2 = y1 + 40 * d;
-        c.drawText(String.format(Locale.ROOT, "%02d:%02d.%02d", mm, ss, cc), pad, y2, p);
+        String tm = String.format(Locale.ROOT, "%02d:%02d.%02d", mm, ss, cc);
+        c.drawText(tm, pad, y2, p);
+        float tmW = p.measureText(tm);
+        double tot = engine.maxLen() / (double) AudioEngine.SR;
+        p.setTextSize(12 * d);
+        p.setColor(DIM);
+        c.drawText(String.format(Locale.ROOT, " / %02d:%02d", (int) (tot / 60), (int) (tot % 60)), pad + tmW, y2, p);
+        p.setColor(FG);
 
         // vitesse + pistes occupées
         p.setTextAlign(Paint.Align.RIGHT);
@@ -68,7 +83,7 @@ public class DisplayView extends View {
         c.drawText(sp, w - pad, y2 - 18 * d, p);
         float bx = w - pad;
         for (int i = 2; i >= 0; i--) {
-            boolean has = engine.tracks[i].len > 0;
+            boolean has = engine.tracks[i].frames() > 0;
             boolean cur = i == engine.current;
             float s = 9 * d;
             rf.set(bx - s, y2 - s + 1 * d, bx, y2 + 1 * d);
@@ -97,10 +112,10 @@ public class DisplayView extends View {
                 if (!engine.mix && ti != engine.current) continue;
                 AudioEngine.Track t = tr3[ti];
                 short[] dd = t.data;
-                int l = Math.min(t.len, dd.length);
+                int l = Math.min(t.len, dd.length / 2);
                 int aa = Math.max(0, a), bb = Math.min(l, b);
                 for (int i = aa; i < bb; i += 6) {
-                    int v = Math.abs(dd[i]);
+                    int v = Math.max(Math.abs(dd[2 * i]), Math.abs(dd[2 * i + 1]));
                     if (v > pk) pk = v;
                 }
             }

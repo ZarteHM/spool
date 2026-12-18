@@ -71,6 +71,8 @@ public class KeyView extends View {
 
         p.setColor(textColor);
         p.setTextSize(Math.min(18 * d, (h - depth) * 0.36f));
+        float tw = p.measureText(label), maxW = w - 12 * d;
+        if (tw > maxW && tw > 0) p.setTextSize(p.getTextSize() * maxW / tw);
         Paint.FontMetrics fm = p.getFontMetrics();
         float cy = off + (h - depth) / 2f - (fm.ascent + fm.descent) / 2f;
         c.drawText(label, w / 2f, cy, p);

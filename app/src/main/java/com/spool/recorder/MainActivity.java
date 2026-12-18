@@ -4,6 +4,7 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ContentValues;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
@@ -123,14 +124,108 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
 
         // vitesse / export
         LinearLayout r3 = row();
-        key(r3, "−", STONE, GRAPHITE, 0, 1).setOnClickListener(v -> changeSpeed(-1));
-        key(r3, "+", STONE, GRAPHITE, 0, 1).setOnClickListener(v -> changeSpeed(1));
+        key(r3, "−", STONE, GRAPHITE, 0, 0.8f).setOnClickListener(v -> changeSpeed(-1));
+        key(r3, "+", STONE, GRAPHITE, 0, 0.8f).setOnClickListener(v -> changeSpeed(1));
         revKey = key(r3, "REV", STONE, GRAPHITE, MINT, 1);
         revKey.setOnClickListener(v -> engine.reverse = !engine.reverse);
-        key(r3, "EXPORT", GRAPHITE, CREAM, 0, 1.4f).setOnClickListener(v -> export());
+        key(r3, "IMPORT", GRAPHITE, CREAM, 0, 1.3f).setOnClickListener(v -> pickFile());
+        key(r3, "EXPORT", GRAPHITE, CREAM, 0, 1.3f).setOnClickListener(v -> export());
         root.addView(r3, rowLp(52));
 
         setContentView(root);
+        handleIncoming(getIntent());
+    }
+
+    // ---------- import de fichiers audio ----------
+    private static final int REQ_PICK = 7;
+    private int importTarget = 0;
+
+    private void pickFile() {
+        if (engine.mode == AudioEngine.REC || engine.busy != null) return;
+        final int t = engine.current;
+        Runnable go = () -> {
+            importTarget = t;
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("audio/*");
+            try { startActivityForResult(i, REQ_PICK); }
+            catch (Exception e) { toast("Aucun sélecteur de fichiers disponible"); }
+        };
+        if (engine.tracks[t].frames() > 0) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Remplacer la piste " + (t + 1) + " ?")
+                    .setMessage("« " + trackName(t) + " » sera remplacé par le fichier choisi.")
+                    .setPositiveButton("Remplacer", (d, w) -> go.run())
+                    .setNegativeButton("Annuler", null)
+                    .show();
+        } else go.run();
+    }
+
+    private String trackName(int i) {
+        String n = engine.names[i];
+        return n == null ? "piste " + (i + 1) : n;
+    }
+
+    @Override
+    protected void onActivityResult(int rc, int res, Intent data) {
+        super.onActivityResult(rc, res, data);
+        if (rc == REQ_PICK && res == RESULT_OK && data != null && data.getData() != null)
+            importInto(importTarget, data.getData());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        handleIncoming(intent);
+    }
+
+    /** Fichier ouvert ou partagé depuis une autre app : on demande sur quelle piste le poser. */
+    @SuppressWarnings("deprecation")
+    private void handleIncoming(Intent in) {
+        if (in == null) return;
+        Uri u = null;
+        if (Intent.ACTION_VIEW.equals(in.getAction())) u = in.getData();
+        else if (Intent.ACTION_SEND.equals(in.getAction())) u = in.getParcelableExtra(Intent.EXTRA_STREAM);
+        if (u == null) return;
+        setIntent(new Intent());
+        final Uri uri = u;
+        String[] items = new String[3];
+        for (int i = 0; i < 3; i++)
+            items[i] = "Piste " + (i + 1) + (engine.tracks[i].frames() > 0 ? " — remplacer « " + trackName(i) + " »" : " — vide");
+        new AlertDialog.Builder(this)
+                .setTitle("Importer « " + AudioImporter.displayName(this, uri) + " »")
+                .setItems(items, (d, which) -> importInto(which, uri))
+                .setNegativeButton("Annuler", null)
+                .show();
+    }
+
+    private void importInto(final int t, final Uri uri) {
+        if (engine.mode == AudioEngine.REC) finishRec();
+        if (engine.busy != null) { toast("Un import est déjà en cours"); return; }
+        engine.busy = "IMPORT 0%";
+        new Thread(() -> {
+            try {
+                AudioImporter.Result r = AudioImporter.decode(this, uri,
+                        f -> engine.busy = "IMPORT " + Math.round(f * 100) + "%");
+                if (r.frames == 0) throw new java.io.IOException("Fichier vide");
+                engine.setTrack(t, r.data, r.frames, r.name);
+                final boolean trunc = r.truncated;
+                h.post(() -> {
+                    engine.current = t;
+                    toast(trunc ? "Importé (coupé à " + AudioImporter.MAX_SECONDS / 60 + " min) : " + r.name
+                                : "Importé sur la piste " + (t + 1) + " : " + r.name);
+                });
+                engine.busy = "SAUVEGARDE";
+                engine.saveTrack(getFilesDir(), t);
+            } catch (OutOfMemoryError e) {
+                h.post(() -> toast("Fichier trop long pour la mémoire disponible"));
+            } catch (Exception e) {
+                final String m = e.getMessage();
+                h.post(() -> toast("Import impossible" + (m != null ? " : " + m : "")));
+            } finally {
+                engine.busy = null;
+            }
+        }, "spool-import").start();
     }
 
     private LinearLayout row() {
@@ -172,14 +267,14 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
 
     private void confirmClear(int i) {
         if (engine.mode == AudioEngine.REC) return;
-        if (engine.tracks[i].len == 0) { toast("La piste " + (i + 1) + " est déjà vide"); return; }
+        if (engine.tracks[i].frames() == 0) { toast("La piste " + (i + 1) + " est déjà vide"); return; }
         new AlertDialog.Builder(this)
                 .setTitle("Effacer la piste " + (i + 1) + " ?")
                 .setMessage("L'enregistrement de cette piste sera supprimé définitivement.")
                 .setPositiveButton("Effacer", (dlg, w) -> {
-                    engine.mode = AudioEngine.IDLE;
                     engine.clear(i);
                     new File(getFilesDir(), "track" + (i + 1) + ".wav").delete();
+                    engine.saveNames(getFilesDir());
                 })
                 .setNegativeButton("Annuler", null)
                 .show();
@@ -187,6 +282,7 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
 
     private void rec() {
         if (engine.mode == AudioEngine.REC) { finishRec(); return; }
+        if (engine.busy != null) return;
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             pendingRec = true;
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
@@ -241,14 +337,14 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
                     v.put(MediaStore.Audio.Media.RELATIVE_PATH, Environment.DIRECTORY_MUSIC + "/Spool");
                     Uri u = getContentResolver().insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, v);
                     try (OutputStream os = getContentResolver().openOutputStream(u)) {
-                        AudioEngine.writeWav(os, data, data.length);
+                        AudioEngine.writeWav(os, data, data.length / 2);
                     }
                     where = "Musique/Spool/" + name;
                 } else {
                     File dir = getExternalFilesDir(Environment.DIRECTORY_MUSIC);
                     File f = new File(dir, name);
                     try (FileOutputStream fo = new FileOutputStream(f)) {
-                        AudioEngine.writeWav(fo, data, data.length);
+                        AudioEngine.writeWav(fo, data, data.length / 2);
                     }
                     where = f.getAbsolutePath();
                 }

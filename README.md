@@ -10,7 +10,9 @@ Enregistreur audio de poche pour Android, pensé comme une petite machine à ban
 - **Transport** : `●` enregistrer · `▶` lecture/pause · `■` stop (deux fois = retour au début).
 - **Vitesse** : `−` / `+` de ×0,5 à ×2 (la hauteur suit, comme une bande) · `REV` lecture inversée.
 - **Écran** : mode, temps, piste, vitesse, forme d'onde ±2 s autour de la tête, vu-mètre.
-- **EXPORT** : WAV 44,1 kHz / 16 bits de la piste ou du mixage dans `Musique/Spool/`.
+- **IMPORT** : charge un fichier audio (MP3, AAC/M4A, FLAC, OGG/Opus, WAV…) sur la piste choisie, jusqu'à 12 min, pour le lire, le scrubber ou l'accompagner. Vous pouvez aussi ouvrir ou partager un fichier audio vers Spool depuis une autre app : il vous demande alors sur quelle piste le poser.
+- **Stéréo** : les morceaux importés gardent leur stéréo ; le micro enregistre en mono.
+- **EXPORT** : WAV stéréo 44,1 kHz / 16 bits de la piste ou du mixage dans `Musique/Spool/`.
 - Sauvegarde automatique des pistes entre deux sessions.
 
 ## Compiler
@@ -27,7 +29,8 @@ L'APK est produit dans `app/build/outputs/apk/release/`. Il est signé avec la c
 
 | Fichier | Rôle |
 |---|---|
-| `AudioEngine.java` | Moteur audio : pistes PCM, lecture à vitesse variable, scrub, enregistrement, WAV |
+| `AudioEngine.java` | Moteur audio : pistes PCM stéréo, lecture à vitesse variable, scrub, enregistrement, WAV |
+| `AudioImporter.java` | Décodage des fichiers audio (MediaCodec) et rééchantillonnage à 44,1 kHz |
 | `ReelView.java` | La bobine dessinée et son geste de rotation |
 | `DisplayView.java` | L'écran (temps, forme d'onde, vu-mètre) |
 | `KeyView.java` | Touches dessinées avec relief et LED |
