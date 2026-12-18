@@ -32,11 +32,15 @@ public class ReelView extends View {
             double dt = Math.min(0.05, (now - lastFrameNs) / 1e9);
             lastFrameNs = now;
             velocity *= Math.exp(-dt / DECAY_S);
-            double da = velocity * dt;
+            // En lecture, le moteur continue d'entraîner la bande : l'élan s'ajoute à la
+            // vitesse de lecture, puis s'éteint pour revenir doucement à la vitesse normale.
+            double motor = engine.mode == AudioEngine.PLAY ? (engine.reverse ? -engine.speed : engine.speed) : 0;
+            double total = Math.max(-7.5, Math.min(7.5, velocity / Math.PI + motor)); // × temps réel
+            double moved = total * AudioEngine.SR * dt;
             double before = engine.scrubTarget;
-            engine.scrubBy(da / Math.PI * AudioEngine.SR);
-            tick(da, false);
-            boolean hitEdge = engine.scrubTarget == before && Math.abs(da) > 1e-6;
+            engine.scrubBy(moved);
+            tick(velocity * dt, false);
+            boolean hitEdge = engine.scrubTarget == before && Math.abs(moved) > 1e-3;
             if (Math.abs(velocity) < MIN_VEL || hitEdge || engine.mode == AudioEngine.REC) {
                 stopFling();
                 engine.endScrub();
