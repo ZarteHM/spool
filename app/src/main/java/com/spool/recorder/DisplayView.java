@@ -79,7 +79,8 @@ public class DisplayView extends View {
         // vitesse + pistes occupées
         p.setTextAlign(Paint.Align.RIGHT);
         p.setTextSize(12 * d);
-        String sp = String.format(Locale.ROOT, "%s×%.2f", engine.reverse ? "◀ " : "", engine.speed);
+        String sp = String.format(Locale.ROOT, "%s%s×%.2f", engine.loopOn ? "⟲ A-B  " : "",
+                engine.reverse ? "◀ " : "", engine.speed);
         c.drawText(sp, w - pad, y2 - 18 * d, p);
         float bx = w - pad;
         for (int i = 2; i >= 0; i--) {
@@ -124,6 +125,36 @@ public class DisplayView extends View {
             p.setColor(a + per / 2 < pos ? FG : DIM);
             c.drawLine(xx, mid - hh, xx, mid + hh, p);
         }
+        // boucle A-B : zone ombrée + bords
+        int la = engine.loopA, lb = engine.loopB;
+        if (la >= 0) {
+            float xa = (float) (pad + (la - start) / window * ww);
+            float xb = lb > la ? (float) (pad + (lb - start) / window * ww) : xa;
+            float x0 = Math.max(pad, xa), x1 = Math.min(pad + ww, xb);
+            if (engine.loopOn && x1 > x0) {
+                p.setColor(0x26E4572E);
+                rf.set(x0, wy0 - 2 * d, x1, wy1 + 2 * d);
+                c.drawRect(rf, p);
+            }
+            p.setStrokeWidth(1.5f * d);
+            p.setColor(0xAAE4572E);
+            if (xa >= pad && xa <= pad + ww) c.drawLine(xa, wy0 - 2 * d, xa, wy1 + 2 * d, p);
+            if (lb > la && xb >= pad && xb <= pad + ww) c.drawLine(xb, wy0 - 2 * d, xb, wy1 + 2 * d, p);
+        }
+        // repères ◆ de la piste courante
+        int[] cues = engine.cues[engine.current];
+        p.setTextAlign(Paint.Align.CENTER);
+        p.setTextSize(8.5f * d);
+        for (int ci = 0; ci < 3; ci++) {
+            if (cues[ci] < 0) continue;
+            float xc = (float) (pad + (cues[ci] - start) / window * ww);
+            if (xc < pad || xc > pad + ww) continue;
+            p.setColor(FG);
+            p.setStrokeWidth(1 * d);
+            c.drawLine(xc, wy0, xc, wy1, p);
+            c.drawText("◆" + (ci + 1), xc, wy0 - 3 * d, p);
+        }
+
         p.setColor(RED);
         p.setStrokeWidth(2 * d);
         c.drawLine(w / 2f, wy0 - 2 * d, w / 2f, wy1 + 2 * d, p);

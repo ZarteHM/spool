@@ -39,8 +39,8 @@ public class AudioEngine {
 
         int frames() { return Math.min(len, data.length / 2); }
 
-        /** Lit la trame à la position p (interpolée) et l'ajoute à out[0..1] avec un gain. */
-        void mixInto(double p, float gain, float[] out) {
+        /** Lit la trame à la position p (interpolée) et l'ajoute à out[0..1] avec un gain G/D. */
+        void mixInto(double p, float gl, float gr, float[] out) {
             short[] d = data;
             int l = Math.min(len, d.length / 2);
             int i = (int) Math.floor(p);
@@ -49,8 +49,8 @@ public class AudioEngine {
             float f = (float) (p - i);
             float L = d[2 * i] * (1 - f) + d[2 * j] * f;
             float R = d[2 * i + 1] * (1 - f) + d[2 * j + 1] * f;
-            out[0] += L / 32768f * gain;
-            out[1] += R / 32768f * gain;
+            out[0] += L / 32768f * gl;
+            out[1] += R / 32768f * gr;
         }
     }
 
@@ -65,6 +65,16 @@ public class AudioEngine {
     public volatile boolean scrubbing = false;
     public volatile double scrubTarget = 0;
     public volatile float level = 0;
+    // ---- effets de bande (0..1) ----
+    public volatile float fxWow = 0, fxFlutter = 0, fxSat = 0, fxHiss = 0, fxLofi = 0, fxMotor = 0.35f;
+    // ---- table de mixage : volume 0..1.5, balance -1..1 ----
+    public final float[] vol = {1f, 1f, 1f};
+    public final float[] pan = {0f, 0f, 0f};
+    // ---- repères (3 par piste, -1 = vide) et boucle A-B (en trames) ----
+    public final int[][] cues = {{-1, -1, -1}, {-1, -1, -1}, {-1, -1, -1}};
+    public volatile int loopA = -1, loopB = -1;
+    public volatile boolean loopOn = false;
+
     /** Message affiché à l'écran pendant une opération longue (import…), sinon null. */
     public volatile String busy = null;
 
@@ -114,6 +124,20 @@ public class AudioEngine {
         }
     }
 
+    private FxChain.Params fxParams() {
+        FxChain.Params fp = new FxChain.Params();
+        fp.wow = fxWow; fp.flutter = fxFlutter; fp.sat = fxSat; fp.hiss = fxHiss; fp.lofi = fxLofi;
+        fp.prepare();
+        return fp;
+    }
+
+    /** Gains G/D d'une piste : volume × balance. */
+    private void trackGains(int i, float g, float[] out2) {
+        float pn = pan[i], v = vol[i] * g;
+        out2[0] = v * (pn > 0 ? 1 - pn : 1);
+        out2[1] = v * (pn < 0 ? 1 + pn : 1);
+    }
+
     private void outLoop() {
         int minBuf = AudioTrack.getMinBufferSize(SR, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
         AudioTrack at = new AudioTrack.Builder()
@@ -132,6 +156,8 @@ public class AudioEngine {
         final int N = 256;
         short[] buf = new short[N * 2];
         float[] fr = new float[2];
+        float[] tg = new float[2];
+        FxChain fx = new FxChain();
         double rate = 0;
         while (running) {
             int m = mode;
@@ -143,11 +169,24 @@ public class AudioEngine {
             boolean mx = mix;
             int ml = maxLen();
             float peak = 0;
+            FxChain.Params fp = fxParams();
+            float motor = fxMotor;
+            // moteur : temps de démarrage et de freinage de la bande
+            double aStart = 1 - Math.exp(-1 / ((0.004 + motor * 0.25) * SR));
+            double aStop = 1 - Math.exp(-1 / ((0.006 + motor * 0.9) * SR));
+            int la = loopA, lb = loopB;
+            boolean loop = loopOn && la >= 0 && lb > la + 64;
             for (int k = 0; k < N; k++) {
                 fr[0] = 0; fr[1] = 0;
+                float moving;
                 if (m == REC) {
                     rate = 0;
-                    if (mx) for (int i = 0; i < 3; i++) if (i != cur) tracks[i].mixInto(p, 0.7f, fr);
+                    moving = mx ? 1f : 0f;
+                    if (mx) for (int i = 0; i < 3; i++) if (i != cur) {
+                        trackGains(i, 0.7f, tg);
+                        tracks[i].mixInto(p, tg[0], tg[1], fr);
+                    }
+                    fx.rateMod(fp);
                 } else {
                     double target, smooth;
                     if (scrub) {
@@ -156,21 +195,34 @@ public class AudioEngine {
                         smooth = 0.01;
                     } else if (m == PLAY) {
                         target = reverse ? -speed : speed;
-                        smooth = 0.003;
+                        smooth = Math.abs(rate) < Math.abs(target) ? aStart : 0.003;
                     } else {
                         target = 0;
-                        smooth = 0.004;
+                        smooth = aStop;
                     }
                     rate += (target - rate) * smooth;
+                    double mod = fx.rateMod(fp);
+                    moving = (float) Math.min(1.0, Math.abs(rate) * 3.0);
                     if (Math.abs(rate) > 1e-5) {
                         // la bande qui ralentit s'éteint
-                        float g = (float) Math.min(1.0, Math.abs(rate) * 3.0);
-                        if (mx) for (int i = 0; i < 3; i++) tracks[i].mixInto(p, 0.7f * g, fr);
-                        else tracks[cur].mixInto(p, g, fr);
-                        p += rate;
+                        float g = moving;
+                        if (mx) for (int i = 0; i < 3; i++) {
+                            trackGains(i, 0.7f * g, tg);
+                            tracks[i].mixInto(p, tg[0], tg[1], fr);
+                        } else {
+                            trackGains(cur, g, tg);
+                            tracks[cur].mixInto(p, tg[0], tg[1], fr);
+                        }
+                        p += scrub ? rate : rate * mod;
+                        if (loop && m == PLAY && !scrub) {
+                            if (rate > 0 && p >= lb) p -= (lb - la);
+                            else if (rate < 0 && p <= la) p += (lb - la);
+                        }
                         if (p < 0) { p = 0; rate = 0; }
+                        if (p > ml && !scrub && m != PLAY) { p = ml; rate = 0; }
                     }
                 }
+                fx.process(fr, moving, fp);
                 for (int c = 0; c < 2; c++) {
                     float s = fr[c];
                     if (s > 1f) s = 1f; else if (s < -1f) s = -1f;
@@ -181,7 +233,7 @@ public class AudioEngine {
             }
             if (m != REC) {
                 if (Double.isNaN(seekReq)) pos = p;
-                if (m == PLAY && !scrub) {
+                if (m == PLAY && !scrub && !loop) {
                     boolean end = reverse ? p <= 0 : p >= ml;
                     if (end) {
                         mode = IDLE;
@@ -263,7 +315,8 @@ public class AudioEngine {
             t.len = frames;
         }
         names[i] = name;
-        if (i == current || mix) seek(0);
+        cues[i][0] = cues[i][1] = cues[i][2] = -1;
+        if (i == current || mix) { loopOn = false; loopA = loopB = -1; seek(0); }
     }
 
     // ---------- fichiers WAV ----------
@@ -286,22 +339,38 @@ public class AudioEngine {
         o.flush();
     }
 
-    /** Copie la piste (ou le mixage des 3 pistes) en stéréo entrelacée. */
+    /**
+     * Rendu pour l'export : piste seule ou mixage, avec volumes, balances et effets de bande,
+     * à vitesse ×1, comme on l'entend en lecture.
+     */
     public short[] render(boolean mixdown, int track) {
-        if (!mixdown) {
-            Track t = tracks[track];
-            return Arrays.copyOf(t.data, t.frames() * 2);
-        }
         int ml = 0;
-        for (Track t : tracks) ml = Math.max(ml, t.frames());
+        if (mixdown) for (Track t : tracks) ml = Math.max(ml, t.frames());
+        else ml = tracks[track].frames();
         short[] out = new short[ml * 2];
-        for (int i = 0; i < ml * 2; i++) {
-            int s = 0;
-            for (Track t : tracks) if (i < t.frames() * 2) s += t.data[i];
-            s = (int) (s * 0.7f);
-            out[i] = (short) Math.max(-32768, Math.min(32767, s));
+        FxChain fx = new FxChain();
+        FxChain.Params fp = fxParams();
+        float[] fr = new float[2], tg = new float[2];
+        double p = 0;
+        int o = 0;
+        while (o < ml && p < ml) {
+            fr[0] = 0; fr[1] = 0;
+            if (mixdown) for (int i = 0; i < 3; i++) {
+                trackGains(i, 0.7f, tg);
+                tracks[i].mixInto(p, tg[0], tg[1], fr);
+            } else {
+                trackGains(track, 1f, tg);
+                tracks[track].mixInto(p, tg[0], tg[1], fr);
+            }
+            fx.process(fr, 1f, fp);
+            for (int c = 0; c < 2; c++) {
+                float v = Math.max(-1f, Math.min(1f, fr[c]));
+                out[o * 2 + c] = (short) (v * 32767);
+            }
+            o++;
+            p += fx.rateMod(fp);
         }
-        return out;
+        return o == ml ? out : Arrays.copyOf(out, o * 2);
     }
 
     public void saveTrack(File dir, int i) {
