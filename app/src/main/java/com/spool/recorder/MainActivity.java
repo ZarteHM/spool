@@ -5,7 +5,9 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
+import android.provider.Settings;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -81,10 +83,12 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
         brand.setLetterSpacing(0.15f);
         brand.setTypeface(android.graphics.Typeface.create("sans-serif-black", android.graphics.Typeface.NORMAL));
         TextView sub = new TextView(this);
-        sub.setText("enregistreur à bobine · 3 pistes");
+        sub.setText("v" + appVersion() + " · enregistreur à bobine");
         sub.setTextColor(0x992A2A2A);
         sub.setTextSize(11);
         sub.setGravity(Gravity.END);
+        head.setOnClickListener(v -> checkUpdates(true));
+        head.setContentDescription("Vérifier les mises à jour");
         head.addView(brand, new LinearLayout.LayoutParams(0, -2, 1));
         head.addView(sub, new LinearLayout.LayoutParams(0, -2, 1.6f));
         root.addView(head, new LinearLayout.LayoutParams(-1, -2));
@@ -134,6 +138,95 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
 
         setContentView(root);
         handleIncoming(getIntent());
+        autoCheckUpdates();
+    }
+
+    // ---------- mises à jour ----------
+    private Updater.Release pendingUpdate;
+
+    private String appVersion() {
+        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
+        catch (PackageManager.NameNotFoundException e) { return "0"; }
+    }
+
+    /** Vérifie au plus une fois par jour, en silence si rien de neuf. */
+    private void autoCheckUpdates() {
+        android.content.SharedPreferences sp = getSharedPreferences("spool", MODE_PRIVATE);
+        long last = sp.getLong("lastUpdateCheck", 0);
+        if (System.currentTimeMillis() - last < 24L * 3600 * 1000) return;
+        sp.edit().putLong("lastUpdateCheck", System.currentTimeMillis()).apply();
+        checkUpdates(false);
+    }
+
+    private void checkUpdates(boolean manual) {
+        if (engine.busy != null) return;
+        if (manual) toast("Recherche de mises à jour…");
+        new Thread(() -> {
+            try {
+                Updater.Release r = Updater.fetchLatest();
+                h.post(() -> {
+                    if (isFinishing()) return;
+                    if (Updater.isNewer(r.version, appVersion())) offerUpdate(r);
+                    else if (manual) toast("Spool est à jour (v" + appVersion() + ")");
+                });
+            } catch (Exception e) {
+                if (manual) {
+                    final String m = e.getMessage();
+                    h.post(() -> toast("Vérification impossible" + (m != null ? " : " + m : "")));
+                }
+            }
+        }, "spool-update-check").start();
+    }
+
+    private void offerUpdate(Updater.Release r) {
+        String notes = r.notes == null ? "" : r.notes.trim();
+        if (notes.length() > 600) notes = notes.substring(0, 600) + "…";
+        new AlertDialog.Builder(this)
+                .setTitle("Spool v" + r.version + " est disponible")
+                .setMessage((notes.isEmpty() ? "" : notes + "\n\n") + "Vous avez la v" + appVersion()
+                        + ". Vos pistes sont conservées pendant la mise à jour.")
+                .setPositiveButton("Mettre à jour", (d, w) -> startUpdate(r))
+                .setNegativeButton("Plus tard", null)
+                .show();
+    }
+
+    private void startUpdate(Updater.Release r) {
+        if (!getPackageManager().canRequestPackageInstalls()) {
+            pendingUpdate = r;
+            toast("Autorisez Spool à installer des applications, puis revenez");
+            startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + getPackageName())));
+            return;
+        }
+        if (engine.mode == AudioEngine.REC) finishRec();
+        engine.mode = AudioEngine.IDLE;
+        engine.busy = "MAJ 0%";
+        new Thread(() -> {
+            try {
+                Updater.downloadAndInstall(this, r, f -> engine.busy = "MAJ " + Math.round(f * 100) + "%");
+                engine.busy = "INSTALLATION";
+            } catch (Exception e) {
+                engine.busy = null;
+                final String m = e.getMessage();
+                h.post(() -> toast("Mise à jour impossible" + (m != null ? " : " + m : "")));
+            }
+        }, "spool-update").start();
+    }
+
+    @SuppressWarnings("deprecation")
+    private boolean handleInstallStatus(Intent in) {
+        if (in == null || !Updater.ACTION_INSTALL_STATUS.equals(in.getAction())) return false;
+        int st = in.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
+        if (st == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+            Intent confirm = in.getParcelableExtra(Intent.EXTRA_INTENT);
+            if (confirm != null) startActivity(confirm);
+        } else if (st != PackageInstaller.STATUS_SUCCESS) {
+            engine.busy = null;
+            String m = in.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
+            toast(st == PackageInstaller.STATUS_FAILURE_ABORTED ? "Mise à jour annulée"
+                    : "Échec de l'installation" + (m != null ? " : " + m : ""));
+        }
+        return true;
     }
 
     // ---------- import de fichiers audio ----------
@@ -176,6 +269,7 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if (handleInstallStatus(intent)) return;
         handleIncoming(intent);
     }
 
@@ -377,6 +471,11 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
     protected void onResume() {
         super.onResume();
         engine.startOutput();
+        if (pendingUpdate != null && getPackageManager().canRequestPackageInstalls()) {
+            Updater.Release r = pendingUpdate;
+            pendingUpdate = null;
+            startUpdate(r);
+        }
         h.post(tick);
     }
 

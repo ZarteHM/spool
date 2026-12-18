@@ -14,6 +14,7 @@ Enregistreur audio de poche pour Android, pensé comme une petite machine à ban
 - **Stéréo** : les morceaux importés gardent leur stéréo ; le micro enregistre en mono.
 - **EXPORT** : WAV stéréo 44,1 kHz / 16 bits de la piste ou du mixage dans `Musique/Spool/`.
 - Sauvegarde automatique des pistes entre deux sessions.
+- **Mises à jour intégrées** : Spool regarde une fois par jour s'il existe une release plus récente sur GitHub (touchez l'en-tête « spool » pour vérifier tout de suite), télécharge l'APK et lance l'installation. Les pistes sont conservées. Le dépôt doit être public pour que l'app puisse lire les releases.
 
 ## Compiler
 
