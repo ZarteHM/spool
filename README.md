@@ -4,7 +4,7 @@ Enregistreur audio de poche pour Android, pensé comme une petite machine à ban
 
 ## Fonctions
 
-- **Bobine tactile** : elle tourne avec la lecture. Tournez-la du doigt pour scrubber l'audio comme sur une bande (½ tour = 1 s), avec retour haptique.
+- **Bobine tactile** : elle tourne avec la lecture. Tournez-la du doigt pour scrubber l'audio comme sur une bande (½ tour = 1 s), avec retour haptique. Un swipe rapide la lance : elle continue sur son élan et ralentit seule ; posez le doigt pour l'arrêter.
 - **3 pistes** : touches `1` `2` `3`. Appui long = effacer la piste (avec confirmation).
 - **MIX** : lecture des 3 pistes ensemble ; pendant l'enregistrement, écoute des autres pistes (overdub).
 - **Transport** : `●` enregistrer · `▶` lecture/pause · `■` stop (deux fois = retour au début).

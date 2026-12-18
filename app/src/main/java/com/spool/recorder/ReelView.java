@@ -15,6 +15,54 @@ public class ReelView extends View {
     private final RectF rf = new RectF();
     private float lastAngle;
     private double tickAccum;
+    // inertie : vitesse angulaire en rad/s, lissée pendant le geste
+    private double velocity;
+    private long lastMoveNs, lastFrameNs;
+    private boolean flinging;
+    /** Constante de temps du ralentissement (s) : plus grand = la bobine tourne plus longtemps. */
+    private static final double DECAY_S = 0.9;
+    /** Vitesse max ≈ 7× le temps réel (le moteur suit jusqu'à 8×). */
+    private static final double MAX_VEL = 7 * Math.PI;
+    private static final double MIN_VEL = 0.25;
+
+    private final Runnable flingStep = new Runnable() {
+        @Override public void run() {
+            if (!flinging) return;
+            long now = System.nanoTime();
+            double dt = Math.min(0.05, (now - lastFrameNs) / 1e9);
+            lastFrameNs = now;
+            velocity *= Math.exp(-dt / DECAY_S);
+            double da = velocity * dt;
+            double before = engine.scrubTarget;
+            engine.scrubBy(da / Math.PI * AudioEngine.SR);
+            tick(da, false);
+            boolean hitEdge = engine.scrubTarget == before && Math.abs(da) > 1e-6;
+            if (Math.abs(velocity) < MIN_VEL || hitEdge || engine.mode == AudioEngine.REC) {
+                stopFling();
+                engine.endScrub();
+            } else {
+                postOnAnimation(this);
+            }
+        }
+    };
+
+    /** Arrête net une bobine lancée (touche ■). */
+    public void stopSpin() {
+        if (flinging) { stopFling(); engine.endScrub(); }
+    }
+
+    private void stopFling() {
+        flinging = false;
+        removeCallbacks(flingStep);
+    }
+
+    private void tick(double da, boolean strong) {
+        tickAccum += da;
+        if (Math.abs(tickAccum) > Math.PI / 18) {
+            tickAccum = 0;
+            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+        }
+    }
     private final float d;
 
     public ReelView(Context c, AudioEngine e) {
@@ -130,6 +178,9 @@ public class ReelView extends View {
             case MotionEvent.ACTION_DOWN:
                 lastAngle = angleOf(e);
                 tickAccum = 0;
+                velocity = 0;
+                lastMoveNs = System.nanoTime();
+                if (flinging) stopFling();   // poser le doigt arrête la bobine qui tourne
                 engine.beginScrub();
                 getParent().requestDisallowInterceptTouchEvent(true);
                 return true;
@@ -139,17 +190,34 @@ public class ReelView extends View {
                 if (da > Math.PI) da -= 2 * Math.PI;
                 if (da < -Math.PI) da += 2 * Math.PI;
                 lastAngle = a;
+                long now = System.nanoTime();
+                double dt = (now - lastMoveNs) / 1e9;
+                lastMoveNs = now;
+                if (dt > 1e-4) {
+                    double inst = da / dt;
+                    velocity = velocity * 0.6 + inst * 0.4;
+                }
                 // 1/2 tour = 1 seconde : la bande suit le doigt
                 engine.scrubBy(da / Math.PI * AudioEngine.SR);
-                tickAccum += da;
-                if (Math.abs(tickAccum) > Math.PI / 18) {
-                    tickAccum = 0;
-                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                tick(da, true);
+                return true;
+            }
+            case MotionEvent.ACTION_UP: {
+                // doigt immobile avant de lâcher : pas d'élan
+                double idle = (System.nanoTime() - lastMoveNs) / 1e9;
+                if (idle > 0.06) velocity = 0;
+                velocity = Math.max(-MAX_VEL, Math.min(MAX_VEL, velocity));
+                if (Math.abs(velocity) > 1.5) {
+                    flinging = true;
+                    lastFrameNs = System.nanoTime();
+                    postOnAnimation(flingStep);
+                } else {
+                    engine.endScrub();
                 }
                 return true;
             }
-            case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
+                stopFling();
                 engine.endScrub();
                 return true;
         }

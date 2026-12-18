@@ -309,6 +309,7 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
     }
 
     private void stop() {
+        reel.stopSpin();
         if (engine.mode == AudioEngine.REC) finishRec();
         else if (engine.mode == AudioEngine.PLAY) engine.mode = AudioEngine.IDLE;
         else engine.seek(0); // deuxième appui : retour au début
