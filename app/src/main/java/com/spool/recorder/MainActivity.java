@@ -532,7 +532,8 @@ public class MainActivity extends Activity implements AudioEngine.Listener {
     }
 
     private void offerUpdate(Updater.Release r) {
-        String notes = r.notes == null ? "" : r.notes.trim();
+        // notes de release en Markdown : on retire le gras et le code pour la boîte de dialogue
+        String notes = r.notes == null ? "" : r.notes.replace("**", "").replace("`", "").trim();
         if (notes.length() > 600) notes = notes.substring(0, 600) + "…";
         new AlertDialog.Builder(this)
                 .setTitle("Spool v" + r.version + " est disponible")
